@@ -218,3 +218,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# ACT checkpoints, logs and model cache on the GPU host
+/outputs/act/
