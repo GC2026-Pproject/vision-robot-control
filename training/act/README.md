@@ -23,6 +23,16 @@ bash training/act/run.sh check
 
 코드와 Cyclo 데이터는 같은 브랜치에 있습니다. 두 변경이 `main`에 병합된 뒤에는 기본 브랜치를 클론해도 됩니다. 첫 검사는 ROBOTIS 이미지를 받고, GPU를 확인한 뒤 67개 에피소드 각각의 첫 프레임과 마지막 프레임을 디코딩하고 실제 샘플 하나를 ACT에 통과시킵니다. 마지막에 `ACT forward on cuda`가 나오면 준비됐습니다. 첫 이미지 다운로드와 체크포인트 저장을 위해 GPU PC의 Docker 디스크와 작업 폴더에 여유 공간을 확보하세요. 기반 이미지는 이 프로젝트에서 확인한 Docker 표시 크기가 약 37 GB입니다.
 
+### Docker에서 `AMD CDI spec not found`가 뜰 때
+
+Ubuntu의 `nvidia-smi -L`에서 RTX가 보이는데 Docker에서 이 오류가 뜨면, 아래 명령으로 Docker에 NVIDIA 장치를 직접 지정해 확인하세요.
+
+```bash
+docker run --rm --device=nvidia.com/gpu=all --entrypoint nvidia-smi omx-act-training:cyclo-v1 -L
+```
+
+RTX 모델명이 나오면 현재 학습 브랜치에서 `git pull --ff-only` 후 `bash training/act/run.sh check`를 실행하세요. 검사·학습·재개는 NVIDIA CDI로 PyTorch의 CUDA 접근을 먼저 확인하며, 기존 Docker GPU 런타임도 지원합니다. 위 명령에서도 장치를 찾지 못하면 GPU PC에서 `nvidia-ctk --debug cdi list`로 `nvidia.com/gpu=all`이 등록됐는지 확인하세요. [Docker CDI 장치 지정](https://docs.docker.com/reference/cli/docker/container/run/#cdi-devices) · [NVIDIA CDI 진단](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/cdi-support.html)
+
 ## 3. VS Code에서 학습 시작
 
 원격 VS Code의 **File → Open Folder...**에서 방금 받은 `vision-robot-control` 폴더를 엽니다. **Terminal → Run Task...**에서 아래 작업을 선택합니다. 실행 이름 기본값은 `box-o`입니다.

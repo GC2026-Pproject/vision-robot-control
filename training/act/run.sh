@@ -32,7 +32,19 @@ opts=(--rm --user "$(id -u):$(id -g)" --shm-size=2g
 if [[ $mode == check-data ]]; then
   exec docker run "${opts[@]}" "$image" /work/check.py --device cpu
 fi
-opts+=(--gpus all)
+# Docker's vendor selection for --gpus all can ask for an AMD CDI spec on an NVIDIA host.
+# Probe CUDA with the same image and user before submitting a detached training run.
+probe=("$image" -c 'import sys, torch; sys.exit(0 if torch.cuda.is_available() else "PyTorch cannot access CUDA")')
+if cdi_error=$(docker run "${opts[@]}" --device=nvidia.com/gpu=all "${probe[@]}" 2>&1); then
+  opts+=(--device=nvidia.com/gpu=all)
+elif runtime_error=$(docker run "${opts[@]}" --gpus all "${probe[@]}" 2>&1); then
+  opts+=(--gpus all)
+else
+  printf 'NVIDIA CDI (--device=nvidia.com/gpu=all): %s\nDocker GPU runtime (--gpus all): %s\n' \
+    "$cdi_error" "$runtime_error" >&2
+  echo "On the GPU host, inspect: nvidia-ctk --debug cdi list" >&2
+  exit 1
+fi
 if [[ $mode == check ]]; then
   exec docker run "${opts[@]}" "$image" /work/check.py --device cuda
 fi
