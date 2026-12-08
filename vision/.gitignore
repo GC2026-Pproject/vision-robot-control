@@ -1,0 +1,10 @@
+/models/
+/output/
+/sdk/
+*.task
+*.part
+*.dll
+*.mp4
+*.mov
+*.avi
+*.mkv
