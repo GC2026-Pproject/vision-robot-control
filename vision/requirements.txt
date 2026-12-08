@@ -1,0 +1,6 @@
+mediapipe==1.2.3
+opencv-contrib-python==5.1.0.95
+numpy==2.5.5
+scipy==1.18.1
+pygrabber==0.2
+comtypes==1.5.0
