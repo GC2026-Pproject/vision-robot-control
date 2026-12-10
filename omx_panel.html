@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>1차 개선 · OMX 팔로워</title>
+<title>2차 개선 · 그리퍼 5/1 cm · OMX 팔로워</title>
 <style>
 * {box-sizing:border-box}
 body {margin:0;height:100dvh;display:flex;flex-direction:column;background:#f2f4f1;color:#182723;font:15px/1.5 system-ui,sans-serif}
@@ -18,27 +18,34 @@ output {color:#344c41}
 iframe {width:100%;border:0;flex:1;min-height:0}
 #waiting {padding:1em clamp(14px,4vw,56px)}
 [hidden] {display:none}
+.figures {color:#16583f;font-weight:650;text-underline-offset:3px}
+#completed{background:#f2f5f3;flex:none;border-bottom:1px solid #cbd7cf}#completed summary{cursor:pointer;padding:8px clamp(14px,4vw,56px);font-weight:650;color:#16583f}#completed iframe{display:block;height:min(60dvh,660px);background:white}#completed a{color:#16583f}
 </style></head><body>
-<header><h1>1차 개선 · OMX 팔로워</h1>
+<header><h1>2차 개선 · 그리퍼 5/1 cm · OMX 팔로워</h1>
 <nav aria-label="팔로워 조작">
 <button type="button" id="launch" title="드라이버와 토크를 확인합니다. 자세 이동은 별도 버튼입니다." disabled>팔로워 연결</button>
 <button type="button" id="home" disabled>시작 자세로 이동</button>
 <button type="button" id="live" disabled>ACT 실행</button>
 <button type="button" id="stop" disabled>작업 중지</button>
 <button type="button" id="monitor" hidden>모니터 다시 연결</button>
+<a href="/runs" target="_blank" rel="noopener">회차 목록</a>
 </nav>
+<a class="figures" href="/figures" target="_blank" rel="noopener">최근 평가 그림 ↗</a>
 <output id="status" aria-live="polite">연결 중</output>
 <div class="feedback" id="stage" role="status"></div>
+<div class="feedback" id="metrics" role="status"></div>
 <div class="feedback" id="error" role="alert"></div>
 <div class="feedback" id="requestError" role="alert"></div>
 </header>
+<details id="completed" hidden><summary>최근 ACT 회차 결과</summary><iframe title="완료 회차의 필수 지표" id="resultFrame"></iframe></details>
 <p id="waiting">카메라와 팔로워 연결을 기다리는 중입니다. 인증 요청은 실행 터미널에서 확인하세요.</p>
 <iframe id="dashboard" title="Astra 작업 모니터" hidden></iframe>
 <script>
 const buttons = Array.from(document.querySelectorAll('button'));
-const frame = document.querySelector('iframe');
+const frame = document.querySelector('#dashboard');
 const statusText = document.querySelector('output');
 const requestError = document.querySelector('#requestError');
+let shownResult = null;
 let ticket = '', pending = false, lastPort = null, revision = 0;
 async function update() {
     const before = revision;
@@ -48,8 +55,19 @@ async function update() {
         const s = await res.json();
         if (pending || before !== revision) return;
         ticket = s.ticket;
+        const id = s.result_run || '';
+        if (id !== shownResult) {
+            shownResult = id;
+            const box = document.querySelector('#completed');
+            const result = document.querySelector('#resultFrame');
+            box.hidden = !id;
+            box.open = Boolean(id);
+            if (id) result.src = '/result/' + encodeURIComponent(id);
+            else result.removeAttribute('src');
+        }
         statusText.textContent = s.message;
         document.querySelector('#stage').textContent = s.stage || '';
+        document.querySelector('#metrics').textContent = s.metrics || '';
         document.querySelector('#error').textContent = s.error ? '최근 오류 · ' + s.error : '';
         for (const button of buttons) button.disabled = !s.actions.includes(button.id);
         document.querySelector('#monitor').hidden = !s.actions.includes('monitor');

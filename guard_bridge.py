@@ -12,7 +12,7 @@ WINDOW_POINTS = 4  # At 20 Hz, 0.20 s of trajectory time per ROS action.
 class GuardedFollower(Follower):
     def __init__(self):
         super().__init__()
-        self.gate = Gate()
+        self.gate = WorkspaceGate()
         self.lock = threading.Lock()
         self.requests = queue.Queue()
         self.closed = threading.Event()
@@ -98,6 +98,9 @@ class GuardedFollower(Follower):
         self.scale_stamp = self.get_clock().now().nanoseconds
         self.speed_pub.publish(self.speed_msg(factor=factor))
         self.scale_sent_at = time.monotonic()
+        if globals().get("EMIT_METRICS") and factor != getattr(self, "requested_scale", None):
+            print("SCALE " + json.dumps(dict(stamp=self.scale_sent_at, scale=factor, phase=self.phase,
+                                             active=self.active)), flush=True)
         self.requested_scale = factor
         self.scale_ready = False
 

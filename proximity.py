@@ -5,13 +5,16 @@ MAX_AGE = 0.45
 CLEAR_SECONDS = 3.0
 SLOW_SPEED = 0.5
 RELEASE_SECONDS = .25
-STOP_EXIT_M = .12
-SLOW_EXIT_M = .22
+# Distances in metres: enter stop, enter slow, leave stop, leave slow.
+GRIPPER_ZONES = (.01, .05, .015, .06)
+STOP_M, SLOW_M, STOP_EXIT_M, SLOW_EXIT_M = GRIPPER_ZONES
+STOP_MM, SLOW_MM = 1000 * STOP_M, 1000 * SLOW_M
 
 
 class Gate:
     """Enter a closer zone immediately and require sustained clearance to increase speed."""
-    def __init__(self):
+    def __init__(self, zones=GRIPPER_ZONES):
+        self.stop_m, self.slow_m, self.stop_exit_m, self.slow_exit_m = zones
         self.last = None
         self.last_input = None
         self.clear_frame = False
@@ -71,36 +74,36 @@ class Gate:
             if self.absent_since is not None:
                 self.last_reset = "손 재검출"
                 self.absent_since = None
-            if distance < .10:
+            if distance < self.stop_m:
                 self.zone = "STOP"
-                self._stop("STOP", "손끝 깊이 일부 누락 · 10 cm 간격 확인 대기" if self.distance_bound
-                           else "손끝 거리 10 cm 미만")
+                self._stop("STOP", f"손끝 깊이 일부 누락 · {self.stop_m*100:g} cm 간격 확인 대기"
+                           if self.distance_bound else f"손끝 거리 {self.stop_m*100:g} cm 미만")
                 self.hand_hold = True
                 return
             if self.zone == "STOP":
-                if distance < STOP_EXIT_M:
+                if distance < self.stop_exit_m:
                     self.release = None
-                if distance < STOP_EXIT_M or not self._confirmed(stamp, "stop_to_slow"):
-                    self.mode, self.reason = "STOP", "손끝 거리 12 cm 이상 유지 확인 중"
+                if distance < self.stop_exit_m or not self._confirmed(stamp, "stop_to_slow"):
+                    self.mode, self.reason = "STOP", f"손끝 거리 {self.stop_exit_m*100:g} cm 이상 유지 확인 중"
                     return
                 self.zone, self.release = "SLOW", None
-            if self.zone == "SLOW" and distance >= SLOW_EXIT_M and not self.distance_bound:
+            if self.zone == "SLOW" and distance >= self.slow_exit_m and not self.distance_bound:
                 if self._confirmed(stamp, "slow_to_run"):
                     self.zone, self.release = "RUN", None
             else:
                 self.release = None
-                if distance < .20 or self.distance_bound:
+                if distance < self.slow_m or self.distance_bound:
                     self.zone = "SLOW"
             self.mode = self.zone
             self.hand_hold = False
             if self.distance_bound:
                 self.reason = "일부 손끝 깊이 누락 · 거리 하한으로 감속"
             elif self.zone == "RUN":
-                self.reason = "손끝 거리 20 cm 이상"
-            elif distance < .20:
-                self.reason = "손끝 거리 20 cm 미만"
+                self.reason = f"손끝 거리 {self.slow_m*100:g} cm 이상"
+            elif distance < self.slow_m:
+                self.reason = f"손끝 거리 {self.slow_m*100:g} cm 미만"
             else:
-                self.reason = "손끝 거리 22 cm 이상 유지 확인 중"
+                self.reason = f"손끝 거리 {self.slow_exit_m*100:g} cm 이상 유지 확인 중"
         elif kind == "clear":
             if self.mode == "SLOW" and not self.hand_hold:
                 if not self._confirmed(stamp, "slow_clear"):
@@ -143,3 +146,30 @@ class Gate:
                     link=self.link, reason=self.reason,
                     age=age, epoch=self.epoch, last_reset=self.last_reset)
 
+
+class WorkspaceGate(Gate):
+    """Use the moving gripper as the reference for fingertip proximity."""
+    def __init__(self):
+        super().__init__()
+        self.measured = None
+
+    def observation(self, stamp, kind, distances, reason, now):
+        data = distances if isinstance(distances, dict) else {}
+        distance = data.get("gripper")
+        self.measured = None
+        if kind in ("hand", "hand_bound"):
+            if type(distance) not in (int, float) or not math.isfinite(distance) or distance < 0:
+                kind, reason, distance = "unmeasured_hand", "그리퍼 거리 측정 대기", None
+            else:
+                reason = data.get("gripper_link", reason)
+                measured = data.get("measured")
+                if kind == "hand" and type(measured) in (int, float) and math.isfinite(measured) and measured >= 0:
+                    self.measured = measured
+        super().observation(stamp, kind, distance, reason, now)
+
+    def view(self, now):
+        state = super().view(now)
+        if state["distance"] is not None:
+            state["reason"] = "그리퍼 · " + state["reason"]
+        state["gripper_measured"] = self.measured if state["distance"] is not None else None
+        return state

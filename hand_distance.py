@@ -10,6 +10,8 @@ LABELS = dict(zip([f"link{i}" for i in range(8)],
                   ["베이스", "베이스 회전부", "위팔", "아래팔", "손목", "집게 몸체", "집게 왼쪽", "집게 오른쪽"]))
 TIP_PADDING_PX = np.array([[-6., -6.], [6., -6.], [6., 6.], [-6., 6.]])
 TIP_MARGIN_M = .016
+GRIPPER_LINKS = {"link5", "link6", "link7"}
+GRIPPER_LABELS = {LABELS[body] for body in GRIPPER_LINKS}
 
 
 class ArmEnvelope:
@@ -29,6 +31,7 @@ class ArmEnvelope:
             self.boxes.append((body, g, lo, hi, corners))
         if {b[0] for b in self.boxes} != LABELS.keys():
             raise ValueError("Incomplete OMX-F collision geometry")
+        self.gripper_boxes = [box for box in self.boxes if box[0] in GRIPPER_LINKS]
 
     def update(self, ticks):
         angles = (np.asarray(ticks) - 2048) * (math.tau / 4096)
@@ -52,9 +55,11 @@ class ArmEnvelope:
             outlines[LABELS[body]] = np.rint(uv).clip(-10000, 10000).astype(np.int32)
         return in_view, outlines
 
-    def nearest(self, points, *, margin_m=TIP_MARGIN_M):
+    def nearest(self, points, *, margin_m=TIP_MARGIN_M, boxes=None):
         best = (math.inf, "")
-        for body, g, lo, hi, _ in self.boxes:
+        if boxes is None:
+            boxes = self.boxes
+        for body, g, lo, hi, _ in boxes:
             local = (points - self.data.geom_xpos[g]) @ self.data.geom_xmat[g].reshape(3, 3)
             outside = local - np.clip(local, lo, hi)
             # Allow for fingertip extent and depth/registration uncertainty.
@@ -63,8 +68,10 @@ class ArmEnvelope:
                 best = distance, LABELS[body]
         return best
 
-    def hand_distance(self, hands, base_from_camera, intrinsics):
+    def hand_distance(self, hands, base_from_camera, intrinsics, *, boxes=None, margin_m=TIP_MARGIN_M):
         """Closest fingertip on either hand, including a lower bound for missing depths."""
+        if boxes is None:
+            boxes = self.boxes
         nearest = (math.inf, "")
         missing = []
         for hand in hands:
@@ -74,7 +81,7 @@ class ArmEnvelope:
                     or (pixels < 0).any() or (pixels >= [640, 480]).any()
                     or not len(valid) or not np.isfinite(hand.points_base_m).all()):
                 raise ValueError("손끝 위치 또는 깊이 확인 대기")
-            nearest = min(nearest, self.nearest(hand.points_base_m))
+            nearest = min(nearest, self.nearest(hand.points_base_m, boxes=boxes, margin_m=margin_m))
             missing.extend(pixels[np.setdiff1d(range(5), valid)])
         if missing:
             # One cone per missing endpoint, independent of all other fingers' depths.
@@ -86,13 +93,19 @@ class ArmEnvelope:
                 planes *= np.sign(planes @ rays.mean(axis=0))[:, None]
                 if not np.isfinite(planes).all():
                     raise ValueError("손끝 투영 확인 대기")
-                for body, geom, _, _, corners in self.boxes:
+                for body, geom, _, _, corners in boxes:
                     world = corners @ self.data.geom_xmat[geom].reshape(3, 3).T + self.data.geom_xpos[geom]
                     camera = (world - base_from_camera[:3, 3]) @ base_from_camera[:3, :3]
                     # A plane separating the entire link from the tip cone bounds all depths.
                     gap = (-np.max(camera @ planes.T, axis=0)).max()
-                    nearest = min(nearest, (max(0., float(gap) - TIP_MARGIN_M), LABELS[body]))
+                    nearest = min(nearest, (max(0., float(gap) - margin_m), LABELS[body]))
         if not math.isfinite(nearest[0]):
             raise ValueError("손끝 위치 확인 대기")
         return (*nearest, bool(missing))
+
+    def gripper_distance(self, hands, base_from_camera, intrinsics):
+        gripper, jaw, partial = self.hand_distance(hands, base_from_camera, intrinsics,
+                                                  boxes=self.gripper_boxes, margin_m=0.)
+        return dict(gripper=max(0., gripper - TIP_MARGIN_M), gripper_link=jaw,
+                    measured=None if partial else gripper), partial
 

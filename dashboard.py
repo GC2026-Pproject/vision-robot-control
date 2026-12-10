@@ -3,10 +3,13 @@ from collections import deque
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
+from run_names import runs_page
 from pathlib import Path
 import threading
 import time
 from proximity import MAX_AGE
+from observation import ObservationConflict
 
 
 def format_task_time(elapsed_ns):
@@ -18,6 +21,7 @@ def format_task_time(elapsed_ns):
 class Dashboard:
     def __init__(self, port, on_task_end=None):
         self.lock = threading.Lock()
+        self.metrics = None
         self.state = dict(mode="UNKNOWN", reason="연결 대기", speed=0, phase="대기", cursor=0,
                           total=0, active=False, distance=None, link="", remaining=None)
         self.state_at = 0
@@ -31,12 +35,57 @@ class Dashboard:
         page = Path(__file__).with_name("dashboard.html").read_bytes()
         owner = self
         class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                if self.path not in ("/observation/0", "/observation/1"):
+                    self.send_error(404)
+                    return
+                port = self.server.server_port
+                host = self.headers.get("Host")
+                if host not in (f"127.0.0.1:{port}", f"localhost:{port}") or self.headers.get("Origin") != f"http://{host}":
+                    self.send_error(403)
+                    return
+                run = owner.metrics
+                if run is None:
+                    code, body = 409, "ACT 회차가 열려 있지 않습니다."
+                else:
+                    try:
+                        revision = int(self.headers.get("X-Observation-Revision", ""))
+                        state = run.observation.select(self.path[-1], self.headers.get("X-Observation-Run"), revision)
+                        code, body = 200, json.dumps(state)
+                    except ValueError:
+                        code, body = 400, "관찰 상태를 새로고침하세요."
+                    except ObservationConflict as exc:
+                        code, body = 409, str(exc)
+                    except OSError:
+                        code, body = 500, "관찰 파일을 저장할 수 없습니다. 폴더 권한과 남은 용량을 확인하세요."
+                data = body.encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json" if code == 200 else "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                try:
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
             def do_GET(self):
                 path = self.path.split("?")[0]
                 if path == "/":
                     data, mime = page, "text/html; charset=utf-8"
+                elif path == "/runs":
+                    host = self.headers.get("Host")
+                    port = self.server.server_port
+                    if host not in (f"127.0.0.1:{port}", f"localhost:{port}"):
+                        self.send_error(403)
+                        return
+                    root = Path(os.environ.get("OMX_V2_METRICS_DIR", Path(__file__).with_name("metrics"))).expanduser()
+                    data, mime = runs_page(root), "text/html; charset=utf-8"
                 elif path == "/state":
-                    data, mime = json.dumps(owner.snapshot(), ensure_ascii=False).encode(), "application/json"
+                    state = owner.snapshot()
+                    run = owner.metrics
+                    state["observer"] = run.observation.state if run is not None else None
+                    data, mime = json.dumps(state, ensure_ascii=False).encode(), "application/json"
                 elif path == "/camera.jpg":
                     with owner.lock:
                         data = owner.image
@@ -104,15 +153,16 @@ class Dashboard:
             if stamp is not None and (self.ended or time.monotonic() - stamp > MAX_AGE):
                 s["team_measurement"] = dict(counts=[], distance=None, link="", status="최신 측정 대기")
             if not self.ended and time.monotonic()-self.state_at > 0.65:
-                s.update(mode="UNKNOWN", speed=0, distance=None, remaining=None, controller_speed=None,
+                s.update(mode="UNKNOWN", speed=0, distance=None, gripper_measured=None,
+                         link="", remaining=None, controller_speed=None,
                          reason=self.extra.get("error") or "로봇 상태 수신 대기")
             return s
 
     def finish(self, mode, reason):
         with self.lock:
             self.ended = True
-            self.state.update(mode=mode, reason=reason, speed=0, remaining=None,
-                              distance=None, phase="종료", active=False)
+            self.state.update(mode=mode, reason=reason, speed=0, remaining=None, gripper_measured=None,
+                              distance=None, link="", phase="종료", active=False)
             self.events.appendleft((time.strftime("%H:%M:%S"), mode, reason))
 
     def close(self):

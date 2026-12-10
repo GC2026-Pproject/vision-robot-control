@@ -15,6 +15,13 @@ ROOT = Path(__file__).resolve().parent
 LABELS = {"monitor": "모니터", "launch": "팔로워 드라이버 연결", "home": "시작 자세 복귀", "live": "ACT"}
 
 
+from urllib.parse import unquote
+from core_results import latest
+
+def metrics_root():
+    return Path(os.environ.get("OMX_V2_METRICS_DIR", ROOT/"metrics")).expanduser()
+
+
 class Operator:
     def __init__(self, worker_args):
         self.worker_args = worker_args
@@ -26,6 +33,8 @@ class Operator:
         self.message = "모니터 연결 중"
         self.stage = self.last_error = ""
         self.last_task_time = ""
+        self.metrics_message = ""
+        self.result_run = latest(metrics_root())
         self.buffer = b""
         self.stop_started = None
 
@@ -49,6 +58,7 @@ class Operator:
             if self.last_task_time and self.mode in (None, "monitor"):
                 message += " · 직전 ACT " + self.last_task_time
             return dict(actions=self.actions(), port=self.port, ticket=self.ticket, message=message,
+                        metrics=self.metrics_message, result_run=self.result_run,
                         stage=stage, error=self.last_error)
 
     def request(self, action, ticket):
@@ -58,6 +68,8 @@ class Operator:
             self.desired = "monitor" if action == "stop" else action
             if action == "live":
                 self.last_task_time = ""
+                self.metrics_message = ""
+                self.result_run = ""
             if action != "stop":
                 self.last_error = ""
             self.ticket = secrets.token_urlsafe(20)
@@ -113,7 +125,11 @@ class Operator:
                         self.message = "모니터"
                     continue
                 event = json.loads(line)
-                if "task_time" in event and self.mode == "live":
+                if "metrics" in event and self.mode == "live":
+                    self.metrics_message = event["metrics"]
+                elif "result_run" in event and self.mode == "live":
+                    self.result_run = event["result_run"]
+                elif "task_time" in event and self.mode == "live":
                     self.last_task_time = event["task_time"]
                 elif self.interrupted:
                     continue
@@ -176,6 +192,35 @@ class Operator:
             proc.wait()
 
 
+def latest_figures_page():
+    from base64 import b64encode
+    from html import escape
+
+    root = Path(os.environ.get("OMX_V2_METRICS_DIR", ROOT/"metrics")).expanduser()
+    labels = {item.folder.name: item for item in sync_runs(root)}
+    paths = (p for p in root.glob("*/evaluation_overview.png")
+             if p.is_file() and not p.is_symlink() and not p.parent.is_symlink())
+    newest = max(paths, key=lambda p: (p.parent.name in labels, labels[p.parent.name].started.timestamp() if p.parent.name in labels else 0, p.parent.name), default=None)
+    parts = ['<!doctype html><html lang="ko"><meta charset="utf-8">',
+             '<meta name="viewport" content="width=device-width,initial-scale=1">',
+             '<title>최근 ACT 평가 그림</title><style>body{margin:24px auto;max-width:1160px;'
+             'padding:0 16px;font:16px/1.5 system-ui;color:#172f36}img{width:100%;height:auto}'
+             'figure{margin:18px 0}h1{font-size:1.2rem}p{color:#4d6266}</style>',
+             '<main><h1>최근 ACT 평가 그림</h1>']
+    if newest is None:
+        parts.append('<p>저장된 평가 그림이 없습니다. 회차가 끝나면 이 페이지를 새로고침하세요.</p>')
+    else:
+        parts.append('<p>회차 '+escape(labels[newest.parent.name].title if newest.parent.name in labels else newest.parent.name)+'</p>')
+        for path, alt in [(newest,'회차 평가 요약'),(newest.with_name('evaluation_timeline.png'),'접근 거리와 제어 속도 시계열')]:
+            if path.is_file() and not path.is_symlink():
+                png = b64encode(path.read_bytes()).decode("ascii")
+                parts.append(f'<figure><img alt="{alt}" src="data:image/png;base64,{png}"></figure>')
+    return (''.join(parts)+'</main></html>').encode("utf-8")
+
+
+from run_names import runs_page, sync_runs
+
+
 def make_server(operator, port):
     page = (ROOT / "omx_panel.html").read_bytes()
 
@@ -184,12 +229,12 @@ def make_server(operator, port):
             port = self.server.server_port
             return self.headers.get("Host") in (f"127.0.0.1:{port}", f"localhost:{port}")
 
-        def reply(self, code, body=b"", mime="text/plain"):
+        def reply(self, code, body=b"", mime="text/plain", frame="DENY"):
             self.send_response(code)
             self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("X-Frame-Options", frame)
             self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             try:
@@ -202,6 +247,20 @@ def make_server(operator, port):
                 return self.reply(403)
             if self.path == "/":
                 return self.reply(200, page, "text/html; charset=utf-8")
+            if self.path == "/figures":
+                return self.reply(200, latest_figures_page(), "text/html; charset=utf-8")
+            if self.path == "/runs":
+                root = Path(os.environ.get("OMX_V2_METRICS_DIR", ROOT / "metrics")).expanduser()
+                return self.reply(200, runs_page(root), "text/html; charset=utf-8")
+            if self.path.startswith("/result/"):
+                name = unquote(self.path[len("/result/"):])
+                if not name or name in (".","..") or any(ch in name for ch in ("/",chr(92),chr(0))):
+                    return self.reply(404)
+                folder = metrics_root()/name
+                file = folder/"result.html"
+                if folder.is_symlink() or file.is_symlink() or not file.is_file():
+                    return self.reply(404)
+                return self.reply(200,file.read_bytes(),"text/html; charset=utf-8","SAMEORIGIN")
             if self.path == "/state":
                 return self.reply(200, json.dumps(operator.snapshot()).encode(), "application/json")
             self.reply(404)

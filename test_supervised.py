@@ -7,14 +7,15 @@ import unittest
 import urllib.request
 
 from dashboard import Dashboard
-from proximity import Gate, MAX_AGE
+from proximity import Gate, MAX_AGE, WorkspaceGate
 
 ROOT = Path(__file__).resolve().parent
 
 
 class GateTests(unittest.TestCase):
     def setUp(self):
-        self.g = Gate()
+        # Exercise the generic state machine with an independent threshold fixture.
+        self.g = Gate(zones=(.10, .20, .12, .22))
         self.t = 0
         self.clear(52)
 
@@ -182,7 +183,7 @@ def check(ok,msg):
 
 
 def load_bridge():
-    scope = dict(__name__="test_bridge", Follower=object, require=check, Gate=Gate,
+    scope = dict(__name__="test_bridge", Follower=object, require=check, Gate=Gate, WorkspaceGate=WorkspaceGate,
                  IDS=list(range(11,17)), UNIT=math.tau/4096, math=math, NAMES=list("abcdef"),
                  JointTrajectoryPoint=lambda **kw:NS(**kw), Duration=Duration,
                  FollowJointTrajectory=NS(Goal=lambda:NS(trajectory=NS(points=[]))))

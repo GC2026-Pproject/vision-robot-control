@@ -1,6 +1,6 @@
 """Ubuntu OMX-F proximity monitor and supervised ACT execution."""
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager, nullcontext
 import json
 import math
 import os
@@ -13,7 +13,7 @@ import threading
 import time
 
 from dashboard import Dashboard
-from proximity import Gate
+from proximity import WorkspaceGate
 
 ROOT = Path(__file__).resolve().parent
 SCENE = ROOT / "models/mujoco/omx/scene.xml"
@@ -36,6 +36,10 @@ class Bridge:
                     self.camera.add_pose(data)
                     self.state = data
                     self.ui.update(data)
+                    if self.ui.metrics is not None:
+                        self.ui.metrics.robot(data)
+                elif line.startswith("SCALE ") and self.ui.metrics is not None:
+                    self.ui.metrics.command(json.loads(line[6:]))
                 elif line.startswith("OMX "):
                     self.replies.put(json.loads(line[4:]))
                 else:
@@ -169,7 +173,7 @@ def serial_monitor(cam, ui, port_path):
     import fcntl
     import termios
     from dynamixel_sdk import GroupSyncRead, PacketHandler, PortHandler
-    gate = Gate()
+    gate = WorkspaceGate()
     guard = threading.Lock()
     class Observer:
         def vision(self, stamp, kind, distance, link):
@@ -266,7 +270,7 @@ def work(args, ui, stage):
         if not connect_follower(cam, ui, docker, port, args.monitor, stage):
             return
         base = text("ros_follower_bridge.py").partition('if __name__ == "__main__":')[0]
-        code = base + "\n" + text("proximity.py") + "\n" + text("guard_bridge.py")
+        code = base + f"\nEMIT_METRICS = {bool(args.live)}\n" + text("proximity.py") + "\n" + text("guard_bridge.py")
         proc = stack.enter_context(pipe(docker + ["exec", "-i", NAME, "/bin/bash", "-c",
                                                  SETUP+'python3 -u -c "$1"', "bridge", code]))
         bridge = Bridge(proc, cam, ui)
@@ -310,9 +314,19 @@ def work(args, ui, stage):
         ui.mark(gpu=ready["name"])
         stage("GPU 연결됨 · 시작 자세 복귀 대기 또는 이동 중")
         with ui.time_task():
+            if ui.metrics is not None:
+                ui.metrics.marker("home_start")
             move_to_training_start(cam, bridge, limits)
             stage("ACT 실행 중 · 현재 허용 속도와 동작은 아래 모니터를 확인하세요")
-            follow_act(cam, bridge, ui, limits, gpu, 1/DATASET_FPS)
+            if ui.metrics is not None:
+                ui.metrics.marker("act_start")
+            try:
+                follow_act(cam, bridge, ui, limits, gpu, 1/DATASET_FPS)
+                if ui.metrics is not None:
+                    ui.metrics.marker("complete_verified")
+            finally:
+                if ui.metrics is not None:
+                    ui.metrics.marker("act_end")
 
 
 def follow_act(cam, bridge, ui, limits, gpu, interval):
@@ -351,7 +365,7 @@ def follow_act(cam, bridge, ui, limits, gpu, interval):
 
 
 def demo(ui):
-    gate = Gate()
+    gate = WorkspaceGate()
     t0 = last = time.monotonic()
     elapsed = 0.0
     ui.mark(source="모의 데모 · 장비 미연결", gpu="모의 입력", vision="모의 손 거리")
@@ -359,8 +373,9 @@ def demo(ui):
         now = time.monotonic()
         t = (now-t0) % 26
         kind, d = ("clear", None) if t < 8 or t >= 17 else (
-            ("hand", .26) if t < 10 else ("hand", .15) if t < 13 else ("hand", .075) if t < 15 else ("hand", .24))
-        gate.observation(now, kind, d, "손목", now)
+            ("hand", .07) if t < 10 else ("hand", .035) if t < 13 else ("hand", .007) if t < 15 else ("hand", .07))
+        distances = None if d is None else dict(gripper=d, measured=d+.016, gripper_link="집게 왼쪽")
+        gate.observation(now, kind, distances, "", now)
         s = gate.view(now)
         elapsed += s["speed"]*(now-last)
         last = now
@@ -369,6 +384,39 @@ def demo(ui):
         ui.mark(sample=1+index//100)
         ui.update(s)
         time.sleep(.05)
+
+
+@contextmanager
+def record_act(ui, report):
+    from act_metrics import ActRun
+    run = ActRun()
+    ui.metrics = run
+    def announce(message):
+        print(message, flush=True)
+        try:
+            report("metrics", message)
+        except (BrokenPipeError, OSError):
+            pass
+    announce(f"실험 기록 중 · {run.folder}")
+    outcome = "error"
+    try:
+        yield
+        outcome = "completed"
+    except KeyboardInterrupt:
+        outcome = "interrupted"
+        raise
+    finally:
+        try:
+            def result_ready(folder):
+                try:
+                    report("result_run",folder.name)
+                except (BrokenPipeError,OSError):
+                    pass
+            summary = run.finish(outcome,on_ready=result_ready)
+            note = f" · 누락 {run.dropped}행" if run.dropped else ""
+            announce(f"회차 결과 저장 · {run.folder / 'result.html'}{note}")
+        except Exception as exc:
+            announce(f"실험 기록 처리 오류 · {run.folder} · {exc}")
 
 
 def main():
@@ -409,7 +457,8 @@ def main():
         print(f"Ubuntu 작업 모니터  http://127.0.0.1:{ui.server.server_port}", flush=True)
         if args.live or args.home or args.launch or args.monitor:
             try:
-                work(args, ui, lambda value: report("stage", value))
+                with record_act(ui, report) if args.live else nullcontext():
+                    work(args, ui, lambda value: report("stage", value))
             except Exception as exc:
                 report("error", str(exc) or type(exc).__name__)
                 ui.mark(error=str(exc), gpu="중단")

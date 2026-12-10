@@ -92,12 +92,17 @@ class NativeControllerTest(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             node.play(dict(phase="시작 자세", interval=.05, actions=[[n*.004]*6 for n in range(1,12)]))
             self.assertEqual(node.cursor,11)
-            # The hand enters between goals, then remains at 15 cm across the next GPU chunk.
+            # A hand enters the gripper slowdown zone between waypoint groups.
+            def gripper_frame(clearance):
+                now = time.monotonic()
+                node.gate.observation(now, "hand", dict(gripper=clearance,
+                    gripper_link="집게 오른쪽", measured=clearance+.016), "", now)
+                return node.gate.view(now)
             original_gate = node.gate_state
             seen_slow = []
             def at_boundary():
                 if node.phase == "접근 시험" and node.cursor >= 4 and not node.active:
-                    gate.update(mode="SLOW", speed=.5, reason="손 거리 20 cm 미만")
+                    gate.update(gripper_frame(.035))
                 if gate["speed"] == .5:
                     seen_slow.append((node.cursor, node.latest["held"].speed_scaling_factor))
                 return dict(gate)
@@ -127,10 +132,8 @@ class NativeControllerTest(unittest.TestCase):
             def sample():
                 data = original()
                 elapsed = time.monotonic() - start
-                target = 1. if elapsed < .15 or elapsed > 4.1 else (.5 if elapsed < .6 else 0.)
-                if target == 0. and gate["speed"] > 0:
-                    gate["epoch"] += 1
-                gate["speed"] = target
+                clearance = .08 if elapsed < .15 or elapsed > 4.1 else (.035 if elapsed < .6 else .007)
+                gate.update(gripper_frame(clearance))
                 observed.append((elapsed, node.latest["held"].speed_scaling_factor, data["ticks"][0]))
                 return data
             node.sample = sample
