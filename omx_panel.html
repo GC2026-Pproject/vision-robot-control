@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>1차 개선 · OMX 팔로워</title>
+<style>
+* {box-sizing:border-box}
+body {margin:0;height:100dvh;display:flex;flex-direction:column;background:#f2f4f1;color:#182723;font:15px/1.5 system-ui,sans-serif}
+header {padding:14px clamp(14px,4vw,56px);background:white;border-bottom:1px solid #cbd7cf;display:flex;flex-wrap:wrap;gap:10px 24px;align-items:center}
+h1 {font-size:1.12rem;margin:0}
+nav {display:flex;gap:8px;flex-wrap:wrap}
+button {font:inherit;font-weight:650;border:1px solid #a9bcb1;background:white;color:#1b4937;padding:.5em .85em;border-radius:7px;cursor:pointer}
+#live {background:#16583f;color:white;border-color:#16583f}
+#stop {color:#962e31;border-color:#ba8082}
+button:disabled {opacity:.45;cursor:default}
+output {color:#344c41}
+.feedback {flex-basis:100%}
+.feedback:empty {display:none}
+#error, #requestError {color:#962e31;white-space:pre-wrap;overflow-wrap:anywhere}
+iframe {width:100%;border:0;flex:1;min-height:0}
+#waiting {padding:1em clamp(14px,4vw,56px)}
+[hidden] {display:none}
+</style></head><body>
+<header><h1>1차 개선 · OMX 팔로워</h1>
+<nav aria-label="팔로워 조작">
+<button type="button" id="launch" title="드라이버와 토크를 확인합니다. 자세 이동은 별도 버튼입니다." disabled>팔로워 연결</button>
+<button type="button" id="home" disabled>시작 자세로 이동</button>
+<button type="button" id="live" disabled>ACT 실행</button>
+<button type="button" id="stop" disabled>작업 중지</button>
+<button type="button" id="monitor" hidden>모니터 다시 연결</button>
+</nav>
+<output id="status" aria-live="polite">연결 중</output>
+<div class="feedback" id="stage" role="status"></div>
+<div class="feedback" id="error" role="alert"></div>
+<div class="feedback" id="requestError" role="alert"></div>
+</header>
+<p id="waiting">카메라와 팔로워 연결을 기다리는 중입니다. 인증 요청은 실행 터미널에서 확인하세요.</p>
+<iframe id="dashboard" title="Astra 작업 모니터" hidden></iframe>
+<script>
+const buttons = Array.from(document.querySelectorAll('button'));
+const frame = document.querySelector('iframe');
+const statusText = document.querySelector('output');
+const requestError = document.querySelector('#requestError');
+let ticket = '', pending = false, lastPort = null, revision = 0;
+async function update() {
+    const before = revision;
+    try {
+        const res = await fetch('/state', {cache:'no-store', signal:AbortSignal.timeout(2000)});
+        if (!res.ok) throw Error();
+        const s = await res.json();
+        if (pending || before !== revision) return;
+        ticket = s.ticket;
+        statusText.textContent = s.message;
+        document.querySelector('#stage').textContent = s.stage || '';
+        document.querySelector('#error').textContent = s.error ? '최근 오류 · ' + s.error : '';
+        for (const button of buttons) button.disabled = !s.actions.includes(button.id);
+        document.querySelector('#monitor').hidden = !s.actions.includes('monitor');
+        if (s.port !== lastPort) {
+            lastPort = s.port;
+            frame.hidden = !s.port;
+            document.querySelector('#waiting').hidden = !!s.port;
+            if (s.port) frame.src = 'http://127.0.0.1:' + s.port + '/';
+            else frame.removeAttribute('src');
+        }
+    } catch {
+        if (pending || before !== revision) return;
+        for (const button of buttons) button.disabled = true;
+        statusText.textContent = '제어 화면 연결 끊김 · omx_panel.py 실행 터미널을 확인하세요';
+    }
+}
+for (const button of buttons) button.onclick = async () => {
+    if (pending || button.disabled) return;
+    pending = true;
+    revision++;
+    requestError.textContent = '';
+    statusText.textContent = button.textContent + ' 요청 중';
+    for (const b of buttons) b.disabled = true;
+    try {
+        const res = await fetch('/command/' + button.id, {
+            method:'POST', headers:{'X-OMX-Ticket':ticket}, signal:AbortSignal.timeout(2000)
+        });
+        if (res.status === 409) {
+            requestError.textContent = '화면 상태가 바뀌어 이 요청은 접수되지 않았습니다. 현재 상태를 확인하세요.';
+        } else if (res.status === 403) {
+            requestError.textContent = '요청 주소가 거부됐습니다. 실행 터미널에 나온 로컬 주소로 열어 주세요.';
+        } else if (!res.ok) {
+            requestError.textContent = '버튼 요청 오류 · HTTP ' + res.status;
+        } else {
+            statusText.textContent = button.textContent + ' 요청 접수됨';
+        }
+    } catch {
+        requestError.textContent = '버튼 요청의 응답이 끊겼습니다. 중복 실행 전에 현재 상태를 확인하세요.';
+    } finally {
+        pending = false;
+    }
+};
+async function poll() {await update(); setTimeout(poll, 250)}
+poll();
+</script></body></html>

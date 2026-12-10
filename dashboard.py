@@ -1,0 +1,121 @@
+"""Local read-only operator display; no HTTP endpoint controls the arm."""
+from collections import deque
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import threading
+import time
+from proximity import MAX_AGE
+
+
+def format_task_time(elapsed_ns):
+    minutes, remainder = divmod(elapsed_ns // 100_000_000, 600)
+    seconds, tenths = divmod(remainder, 10)
+    return f"{minutes:02d}:{seconds:02d}.{tenths}"
+
+
+class Dashboard:
+    def __init__(self, port, on_task_end=None):
+        self.lock = threading.Lock()
+        self.state = dict(mode="UNKNOWN", reason="연결 대기", speed=0, phase="대기", cursor=0,
+                          total=0, active=False, distance=None, link="", remaining=None)
+        self.state_at = 0
+        self.events = deque(maxlen=12)
+        self.image = b""
+        self.extra = dict(source="Ubuntu · 실물", gpu="대기", vision="대기", sample=0,
+                          task_time="00:00.0", task_time_label="작업 소요 시간 · 대기")
+        self.ended = False
+        self.task_start_ns = None
+        self.on_task_end = on_task_end
+        page = Path(__file__).with_name("dashboard.html").read_bytes()
+        owner = self
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                path = self.path.split("?")[0]
+                if path == "/":
+                    data, mime = page, "text/html; charset=utf-8"
+                elif path == "/state":
+                    data, mime = json.dumps(owner.snapshot(), ensure_ascii=False).encode(), "application/json"
+                elif path == "/camera.jpg":
+                    with owner.lock:
+                        data = owner.image
+                    if not data:
+                        self.send_error(404)
+                        return
+                    mime = "image/jpeg"
+                else:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", mime)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                try:
+                    self.wfile.write(data)
+                except (ConnectionError, OSError):
+                    pass
+            def log_message(self, *_):
+                pass
+        self.server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def update(self, state):
+        with self.lock:
+            if self.ended:
+                return
+            if (state["mode"], state["reason"]) != (self.state["mode"], self.state["reason"]):
+                self.events.appendleft((time.strftime("%H:%M:%S"), state["mode"], state["reason"]))
+            self.state = state
+            self.state_at = time.monotonic()
+
+    def mark(self, **values):
+        with self.lock:
+            self.extra.update(values)
+
+    @contextmanager
+    def time_task(self):
+        with self.lock:
+            self.task_start_ns = time.monotonic_ns()
+        label = "중단까지 경과 시간"
+        try:
+            yield
+            label = "총 수행 시간"
+        finally:
+            with self.lock:
+                value = format_task_time(time.monotonic_ns() - self.task_start_ns)
+                self.extra.update(task_time=value, task_time_label=label)
+                self.task_start_ns = None
+            if self.on_task_end:
+                self.on_task_end(f"{label} {value}")
+
+    def frame(self, jpg):
+        with self.lock:
+            self.image = jpg
+
+    def snapshot(self):
+        with self.lock:
+            s = dict(self.state, **self.extra, events=list(self.events), has_image=bool(self.image))
+            if self.task_start_ns is not None:
+                s.update(task_time=format_task_time(time.monotonic_ns() - self.task_start_ns),
+                         task_time_label="작업 소요 시간")
+            stamp = s.pop("team_stamp", None)
+            if stamp is not None and (self.ended or time.monotonic() - stamp > MAX_AGE):
+                s["team_measurement"] = dict(counts=[], distance=None, link="", status="최신 측정 대기")
+            if not self.ended and time.monotonic()-self.state_at > 0.65:
+                s.update(mode="UNKNOWN", speed=0, distance=None, remaining=None, controller_speed=None,
+                         reason=self.extra.get("error") or "로봇 상태 수신 대기")
+            return s
+
+    def finish(self, mode, reason):
+        with self.lock:
+            self.ended = True
+            self.state.update(mode=mode, reason=reason, speed=0, remaining=None,
+                              distance=None, phase="종료", active=False)
+            self.events.appendleft((time.strftime("%H:%M:%S"), mode, reason))
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+

@@ -1,0 +1,47 @@
+--- a/src/dynamixel_hardware_interface.cpp
++++ b/src/dynamixel_hardware_interface.cpp
+@@ -1469,32 +1469,18 @@
+   const std::shared_ptr<dynamixel_interfaces::srv::GetDataFromDxl::Request> request,
+   std::shared_ptr<dynamixel_interfaces::srv::GetDataFromDxl::Response> response)
+ {
+-  uint8_t id = static_cast<uint8_t>(request->id);
+-  std::string name = request->item_name;
+-
+-  if (dxl_comm_->InsertReadItemBuf(id, name) != DxlError::OK) {
+-    RCLCPP_ERROR_STREAM(logger_, "get_dxl_data_srv_callback InsertReadItemBuf");
+-
+-    response->result = false;
+-    return;
+-  }
+-  double timeout_sec = request->timeout_sec;
+-  if (timeout_sec == 0.0) {
+-    timeout_sec = 1.0;
+-  }
+-  rclcpp::Time t_start = rclcpp::Clock().now();
+-  while (dxl_comm_->CheckReadItemBuf(id, name) == false) {
+-    if ((rclcpp::Clock().now() - t_start).seconds() > timeout_sec) {
+-      RCLCPP_ERROR_STREAM(
+-        logger_,
+-        "get_dxl_data_srv_callback Timeout : " << (rclcpp::Clock().now() - t_start).seconds() );
+-      response->result = false;
+-      return;
+-    }
+-  }
+-
+-  response->item_data = dxl_comm_->GetReadItemDataBuf(id, name);
+-  response->result = true;
++  // This callback runs inside read()'s spin_some, on the bus owner's thread.
++  // Waiting for the next read cycle here would block the cycle that serves it.
++  const uint8_t id = request->id;
++  uint32_t data = 0;
++  const auto status = dxl_comm_->ReadItem(id, id, request->item_name, data);
++  response->result = status == DxlError::OK;
++  if (response->result) {
++    response->item_data = data;
++  } else {
++    RCLCPP_ERROR_STREAM(logger_, "Read failed on ID " << static_cast<int>(id) <<
++      " for " << request->item_name << " (status " << static_cast<int>(status) << ")");
++  }
+ }
+ 
+ void DynamixelHardware::set_dxl_data_srv_callback(

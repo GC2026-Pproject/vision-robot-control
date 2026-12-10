@@ -1,0 +1,9 @@
+# Install in the robot laptop's ACT environment. GPU dependencies stay on the remote PC.
+opencv-contrib-python>=4.10,<6
+mediapipe>=0.10.14,<2
+numpy>=1.24,<3
+scipy>=1.10,<2
+mujoco>=3.2,<4
+dynamixel-sdk>=3.7,<5
+pyserial>=3.5,<4
+
