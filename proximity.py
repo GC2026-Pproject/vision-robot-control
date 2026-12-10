@@ -11,6 +11,22 @@ STOP_M, SLOW_M, STOP_EXIT_M, SLOW_EXIT_M = GRIPPER_ZONES
 STOP_MM, SLOW_MM = 1000 * STOP_M, 1000 * SLOW_M
 
 
+POLICY = "gripper-20-10-5-1"
+LEGACY_POLICY = "gripper-5-1"
+# Upper inclusive clearance in millimetres, controller scale, UI label.
+BANDS = ((10, 0., "정지"), (50, .25, "감속 1"), (100, .5, "감속 2"), (200, .75, "감속 3"))
+BAND_LABEL = {scale: name for _, scale, name in BANDS}
+BAND_LABEL[1.] = "정상"
+
+
+def distance_scale(mm):
+    return next((scale for limit, scale, _ in BANDS if mm <= limit), 1.)
+
+
+def stop_distance(mm, graded):
+    return mm <= STOP_MM if graded else mm < STOP_MM
+
+
 class Gate:
     """Enter a closer zone immediately and require sustained clearance to increase speed."""
     def __init__(self, zones=GRIPPER_ZONES):
@@ -25,6 +41,7 @@ class Gate:
         self.distance_bound = False
         self.link = ""
         self.reason = "비전 입력 대기"
+        self.slow_speed = SLOW_SPEED
         self.zone = "RUN"
         self.release = None
         self.last_reset = ""
@@ -74,36 +91,7 @@ class Gate:
             if self.absent_since is not None:
                 self.last_reset = "손 재검출"
                 self.absent_since = None
-            if distance < self.stop_m:
-                self.zone = "STOP"
-                self._stop("STOP", f"손끝 깊이 일부 누락 · {self.stop_m*100:g} cm 간격 확인 대기"
-                           if self.distance_bound else f"손끝 거리 {self.stop_m*100:g} cm 미만")
-                self.hand_hold = True
-                return
-            if self.zone == "STOP":
-                if distance < self.stop_exit_m:
-                    self.release = None
-                if distance < self.stop_exit_m or not self._confirmed(stamp, "stop_to_slow"):
-                    self.mode, self.reason = "STOP", f"손끝 거리 {self.stop_exit_m*100:g} cm 이상 유지 확인 중"
-                    return
-                self.zone, self.release = "SLOW", None
-            if self.zone == "SLOW" and distance >= self.slow_exit_m and not self.distance_bound:
-                if self._confirmed(stamp, "slow_to_run"):
-                    self.zone, self.release = "RUN", None
-            else:
-                self.release = None
-                if distance < self.slow_m or self.distance_bound:
-                    self.zone = "SLOW"
-            self.mode = self.zone
-            self.hand_hold = False
-            if self.distance_bound:
-                self.reason = "일부 손끝 깊이 누락 · 거리 하한으로 감속"
-            elif self.zone == "RUN":
-                self.reason = f"손끝 거리 {self.slow_m*100:g} cm 이상"
-            elif distance < self.slow_m:
-                self.reason = f"손끝 거리 {self.slow_m*100:g} cm 미만"
-            else:
-                self.reason = f"손끝 거리 {self.slow_exit_m*100:g} cm 이상 유지 확인 중"
+            self._hand_zone(stamp, distance)
         elif kind == "clear":
             if self.mode == "SLOW" and not self.hand_hold:
                 if not self._confirmed(stamp, "slow_clear"):
@@ -133,6 +121,38 @@ class Gate:
                 self.hand_hold = True
             self._stop("UNKNOWN", link or "거리 측정 불가")
 
+    def _hand_zone(self, stamp, distance):
+        if distance < self.stop_m:
+            self.zone = "STOP"
+            self._stop("STOP", f"손끝 깊이 일부 누락 · {self.stop_m*100:g} cm 간격 확인 대기"
+                       if self.distance_bound else f"손끝 거리 {self.stop_m*100:g} cm 미만")
+            self.hand_hold = True
+            return
+        if self.zone == "STOP":
+            if distance < self.stop_exit_m:
+                self.release = None
+            if distance < self.stop_exit_m or not self._confirmed(stamp, "stop_to_slow"):
+                self.mode, self.reason = "STOP", f"손끝 거리 {self.stop_exit_m*100:g} cm 이상 유지 확인 중"
+                return
+            self.zone, self.release = "SLOW", None
+        if self.zone == "SLOW" and distance >= self.slow_exit_m and not self.distance_bound:
+            if self._confirmed(stamp, "slow_to_run"):
+                self.zone, self.release = "RUN", None
+        else:
+            self.release = None
+            if distance < self.slow_m or self.distance_bound:
+                self.zone = "SLOW"
+        self.mode = self.zone
+        self.hand_hold = False
+        if self.distance_bound:
+            self.reason = "일부 손끝 깊이 누락 · 거리 하한으로 감속"
+        elif self.zone == "RUN":
+            self.reason = f"손끝 거리 {self.slow_m*100:g} cm 이상"
+        elif distance < self.slow_m:
+            self.reason = f"손끝 거리 {self.slow_m*100:g} cm 미만"
+        else:
+            self.reason = f"손끝 거리 {self.slow_exit_m*100:g} cm 이상 유지 확인 중"
+
     def view(self, now):
         age = None if self.last is None else now - self.last
         if age is None or age > MAX_AGE:
@@ -141,7 +161,7 @@ class Gate:
         remaining = None
         if self.absent_since is not None and self.hand_hold:
             remaining = max(0.0, CLEAR_SECONDS - (self.last - self.absent_since))
-        return dict(mode=self.mode, speed={"RUN": 1.0, "SLOW": SLOW_SPEED}.get(self.mode, 0.0),
+        return dict(mode=self.mode, speed={"RUN": 1.0, "SLOW": self.slow_speed}.get(self.mode, 0.0),
                     remaining=remaining, distance=self.distance, distance_bound=self.distance_bound,
                     link=self.link, reason=self.reason,
                     age=age, epoch=self.epoch, last_reset=self.last_reset)
@@ -152,6 +172,33 @@ class WorkspaceGate(Gate):
     def __init__(self):
         super().__init__()
         self.measured = None
+
+    def _hand_zone(self, stamp, distance):
+        requested = distance_scale(distance * 1000)
+        if self.distance_bound:
+            requested = min(requested, .5)
+        current = {"RUN": 1., "STOP": 0., "SLOW": self.slow_speed}[self.zone]
+        if requested == 0:
+            self.zone = "STOP"
+            reason = "손끝 깊이 일부 누락 · 1 cm 간격 확인 대기" if self.distance_bound else "손끝 거리 1 cm 이하"
+            self._stop("STOP", reason)
+            self.hand_hold = True
+            return
+        if requested > current:
+            if current == 0 and distance < self.stop_exit_m:
+                self.release = None
+                self.mode, self.reason = "STOP", "손끝 거리 1.5 cm 이상 유지 확인 중"
+                return
+            if not self._confirmed(stamp, ("increase", requested)):
+                self.mode = self.zone
+                self.reason = BAND_LABEL[current] + " 유지 · 거리 확보 확인 중"
+                return
+        self.release = None
+        if requested < 1:
+            self.slow_speed = requested
+        self.zone = self.mode = "RUN" if requested == 1 else "SLOW"
+        self.hand_hold = False
+        self.reason = BAND_LABEL[requested] + (" · 일부 손끝 깊이 누락, 거리 하한 적용" if self.distance_bound else " · 손끝 거리")
 
     def observation(self, stamp, kind, distances, reason, now):
         data = distances if isinstance(distances, dict) else {}

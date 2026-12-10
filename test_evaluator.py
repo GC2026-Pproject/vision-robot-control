@@ -44,6 +44,18 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(s["clear_resume_movement_confirmed"],1)
         self.assertIsNone(s["worker_precision"])
 
+    def test_three_grades_match_their_own_controller_feedback(self):
+        fs = [frame(0), frame(.1, "hand", 200, 1), frame(.2, "hand", 100, 1),
+              frame(.3, "hand", 50, 1), frame(.4, "hand", 10, 1)]
+        feedback = [state(0), state(.11, .75), state(.21, .5), state(.31, .25), state(.41, 0)]
+        scores, _, events = evaluate(fs, feedback, [], 0, .5, graded=True)
+        self.assertEqual([r["event"] for r in events], ["slow75", "slow50", "slow25"])
+        for r in events:
+            self.assertAlmostEqual(scores[r["event"]+"_onset_to_applied_ms_p95"], 10.)
+        feedback[2] = state(.21, .75)
+        scores, _, _ = evaluate(fs, feedback, [], 0, .5, graded=True)
+        self.assertIsNone(scores["slow50_onset_to_applied_ms_p95"])
+
     def test_gaps_retreat_early_and_no_response(self):
         fs=[frame(0,"hand",8,1)]+[frame(i/10,"hand",35,1) for i in range(1,30)]
         states=[state(i/20,0 if i<10 else .5) for i in range(60)]

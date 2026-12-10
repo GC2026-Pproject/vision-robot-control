@@ -1,10 +1,10 @@
 """Recover uninterrupted 0%-hold evidence across gaps preceding the clear period."""
-from proximity import STOP_MM
+from proximity import stop_distance
 from bisect import bisect_right
 from evaluator import MAX_GAP, CLEAR_SECONDS
 
 
-def confirmed_clear(frames, robot, end, existing):
+def confirmed_clear(frames, robot, end, existing, graded=False):
     near = None
     i = 0
     times = [r["t"] for r in robot]
@@ -12,7 +12,7 @@ def confirmed_clear(frames, robot, end, existing):
     while i < len(frames):
         f = frames[i]
         if f["kind"] != "clear":
-            if f["kind"] == "hand" and f["d"] is not None and f["d"] < STOP_MM:
+            if f["kind"] == "hand" and f["d"] is not None and stop_distance(f["d"], graded):
                 near = f
             i += 1
             continue

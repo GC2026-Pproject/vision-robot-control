@@ -19,25 +19,25 @@ class GripperReportTests(unittest.TestCase):
             run.add("events",0,"act_start")
             gate = WorkspaceGate()
             for i,(clearance,ratio,expected) in enumerate([
-                (.05,1,"far"), (.0499,.5,"slow"), (.01,.5,"slow"), (.0099,0,"near")
+                (.20,.75,"slow75"), (.10,.5,"slow50"), (.05,.25,"slow25"), (.01,0,"near")
             ],1):
                 t=i*.1
                 message=dict(gripper=clearance,measured=clearance+.016,gripper_link="집게 왼쪽")
                 gate.observation(t,"hand",message,"집게 왼쪽",t)
                 self.assertEqual(gate.view(t)["speed"],ratio)
-                self.assertEqual(zone(dict(kind="hand",d=clearance*1000)),expected)
+                self.assertEqual(zone(dict(kind="hand",d=clearance*1000), graded=True),expected)
                 run.vision(run.origin+t,run.origin+t+.02,"hand",message,"집게 왼쪽",{"counts":[5]},1)
             run.vision(run.origin+.5,run.origin+.52,"hand_bound",dict(gripper=.002,measured=None),
                        "집게 왼쪽",{"counts":[4]},1)
             run.add("events",.7,"act_end")
             summary=run.finish("interrupted")
             frames=read(run.folder,"vision")
-            self.assertAlmostEqual(float(frames[3]["measured_mm"]),25.9)
-            self.assertAlmostEqual(float(frames[3]["clearance_mm"]),9.9)
+            self.assertAlmostEqual(float(frames[3]["measured_mm"]),26.)
+            self.assertAlmostEqual(float(frames[3]["clearance_mm"]),10.)
             self.assertEqual(frames[4]["measured_mm"],"")
             self.assertEqual(summary["observed_close_entries"],1)
             groups={r["항목"] for r in report(summary)}
-            self.assertTrue({"5 cm 감속","1 cm 정지","정지 시간"} <= groups)
+            self.assertTrue({"감속 1","감속 2","감속 3","1 cm 정지","정지 시간"} <= groups)
             self.assertFalse({"20 cm 감속","10 cm 정지"} & groups)
             self.assertIn("엔코더 정지 확인 시간",(run.folder/"result.html").read_text(encoding="utf8"))
 

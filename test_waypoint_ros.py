@@ -103,7 +103,7 @@ class NativeControllerTest(unittest.TestCase):
             def at_boundary():
                 if node.phase == "접근 시험" and node.cursor >= 4 and not node.active:
                     gate.update(gripper_frame(.035))
-                if gate["speed"] == .5:
+                if gate["speed"] == .25:
                     seen_slow.append((node.cursor, node.latest["held"].speed_scaling_factor))
                 return dict(gate)
             node.gate_state = at_boundary
@@ -114,7 +114,7 @@ class NativeControllerTest(unittest.TestCase):
                 measured = node.fresh_state()["ticks"][0]
                 self.assertAlmostEqual(measured,2048+target[-1][0]/scope["UNIT"],delta=2)
                 self.assertEqual(node.cursor,12)
-            self.assertTrue(any(i>=4 and f==.5 for i,f in seen_slow))
+            self.assertTrue(any(i>=4 and f==.25 for i,f in seen_slow))
             boundary_time = time.monotonic() - start_at
             node.gate_state = original_gate
             gate.update(mode="RUN", speed=1., reason="ok")
@@ -132,7 +132,7 @@ class NativeControllerTest(unittest.TestCase):
             def sample():
                 data = original()
                 elapsed = time.monotonic() - start
-                clearance = .08 if elapsed < .15 or elapsed > 4.1 else (.035 if elapsed < .6 else .007)
+                clearance = .25 if elapsed < .15 or elapsed > 4.1 else (.035 if elapsed < .6 else .007)
                 gate.update(gripper_frame(clearance))
                 observed.append((elapsed, node.latest["held"].speed_scaling_factor, data["ticks"][0]))
                 return data
@@ -142,7 +142,7 @@ class NativeControllerTest(unittest.TestCase):
         while handle.status != 4 and time.monotonic() < end:
             rclpy.spin_once(node, timeout_sec=.01)
         self.assertEqual(handle.status,4)
-        self.assertTrue(any(.25 < t < .6 and f == .5 for t, f, _ in observed))
+        self.assertTrue(any(.25 < t < .6 and f == .25 for t, f, _ in observed))
         held = [q for t, f, q in observed if .85 < t < 4.0 and f == 0.]
         self.assertGreater(len(held), 10)
         self.assertLessEqual(max(held)-min(held),1)

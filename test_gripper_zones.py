@@ -16,8 +16,8 @@ class GripperZonesTests(unittest.TestCase):
         return gate.view(stamp)
 
     def test_gripper_only_approach_edges(self):
-        for gripper, expected in [(.20, 1.), (.099, 1.), (.050, 1.), (.0499, .5),
-                                  (.010, .5), (.0099, 0.)]:
+        for gripper, expected in [(.201, 1.), (.20, .75), (.1001, .75), (.10, .5),
+                                  (.0501, .5), (.05, .25), (.0101, .25), (.01, 0.), (.0099, 0.)]:
             with self.subTest(gripper=gripper):
                 state = self.observe(WorkspaceGate(), 1., gripper)
                 self.assertEqual(state["speed"], expected)
@@ -25,7 +25,7 @@ class GripperZonesTests(unittest.TestCase):
 
     def test_legacy_arm_readings_do_not_override_the_gripper(self):
         for arm in [0., .099, .199, None]:
-            for gripper, speed in [(.07, 1.), (.035, .5), (.008, 0.)]:
+            for gripper, speed in [(.07, .5), (.035, .25), (.008, 0.)]:
                 with self.subTest(arm=arm, gripper=gripper):
                     gate = WorkspaceGate()
                     gate.observation(1., "hand", dict(gripper=gripper, arm=arm), "", 1.)
@@ -35,13 +35,18 @@ class GripperZonesTests(unittest.TestCase):
         gate = WorkspaceGate()
         self.assertEqual(self.observe(gate, 1., .008)["speed"], 0)
         self.assertEqual(self.observe(gate, 1.1, .02)["speed"], 0)
-        self.assertEqual(self.observe(gate, 1.37, .02)["speed"], .5)
-        self.assertEqual(self.observe(gate, 1.48, .065)["speed"], .5)
-        self.assertEqual(self.observe(gate, 1.75, .065)["speed"], 1.)
+        self.assertEqual(self.observe(gate, 1.37, .02)["speed"], .25)
+        self.assertEqual(self.observe(gate, 1.48, .065)["speed"], .25)
+        self.assertEqual(self.observe(gate, 1.75, .065)["speed"], .5)
+
+    def test_partial_depth_respects_both_the_distance_and_the_cap(self):
+        for meters, expected in [(0.21,.5), (.11,.5), (.08,.5), (.045,.25), (.01,0.)]:
+            gate = WorkspaceGate()
+            self.assertEqual(self.observe(gate, 1., meters, "hand_bound")["speed"], expected)
 
     def test_missing_depth_expiry_and_absence(self):
         gate = WorkspaceGate()
-        state = self.observe(gate, 1., .08, kind="hand_bound")
+        state = self.observe(gate, 1., .3, kind="hand_bound")
         self.assertTrue(state["distance_bound"])
         self.assertIsNone(state["gripper_measured"])
         self.assertEqual(state["speed"], .5)
@@ -102,7 +107,8 @@ class GripperZonesTests(unittest.TestCase):
         self.assertGreater(distances["gripper"], .05)
         gate = WorkspaceGate()
         gate.observation(1., "hand", distances, "", 1.)
-        self.assertEqual(gate.view(1.)["speed"], 1.)
+        from proximity import distance_scale
+        self.assertEqual(gate.view(1.)["speed"], distance_scale(distances["gripper"]*1000))
 
     def test_frame_time_interpolation(self):
         samples = [(2.02,[2060]*6), (1.98,[2040]*6)]

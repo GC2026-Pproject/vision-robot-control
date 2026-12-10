@@ -1,5 +1,5 @@
-"""Offline evaluation of the released 5/1 cm policy. All times are host seconds."""
-from proximity import STOP_MM, SLOW_MM
+"""Offline evaluation using the gripper policy recorded for each run. All times are host seconds."""
+from proximity import BANDS, POLICY, STOP_MM, SLOW_MM, distance_scale
 from bisect import bisect_left, bisect_right
 from math import ceil
 from statistics import median
@@ -18,11 +18,19 @@ def p95(values):
     return sorted(values)[ceil(.95 * len(values)) - 1] if values else None
 
 
-def zone(frame):
+SLOW_TARGETS = {"slow" + str(round(scale*100)): scale for _, scale, _ in BANDS if scale}
+
+
+def zone(frame, graded=False):
     if frame["kind"] == "clear":
         return "far"
     if frame["kind"] != "hand" or frame["d"] is None:
         return "unknown"
+    if graded:
+        scale = distance_scale(frame["d"])
+        if scale in (0., 1.):
+            return "near" if scale == 0 else "far"
+        return f"slow{round(scale*100)}"
     return "near" if frame["d"] < STOP_MM else "slow" if frame["d"] < SLOW_MM else "far"
 
 
@@ -91,13 +99,13 @@ def release_type(v):
     return None
 
 
-def opportunities(frames, end):
+def opportunities(frames, end, graded=False):
     """Only confirmed distance frames enter a trial. A lost frame breaks the evidence chain."""
     armed = False
     index = 0
     while index < len(frames):
         frame = frames[index]
-        current = zone(frame)
+        current = zone(frame, graded)
         previous = frames[index-1] if index else None
         continuous = previous is not None and frame["t"]-previous["t"]<=MAX_GAP
         # A genuine near observation remains evidence while a continuous sequence
@@ -108,7 +116,12 @@ def opportunities(frames, end):
         if current=="near":
             armed=True
         releasable = release_type(frame) if armed else None
-        if current=="slow" and continuous and zone(previous)=="far" and not armed:
+        prior = zone(previous, graded) if continuous else "unknown"
+        prior_scale = 1. if prior == "far" else SLOW_TARGETS.get(prior, 0.)
+        if graded and current in SLOW_TARGETS and prior_scale > SLOW_TARGETS[current] and not armed:
+            event, dwell = current, 0.
+            matches = lambda f: zone(f, True) == current
+        elif current=="slow" and continuous and prior=="far" and not armed:
             event, dwell = "slowdown",0.
             matches = lambda f: zone(f)=="slow"
         elif releasable:
@@ -131,11 +144,11 @@ def opportunities(frames, end):
         index=j
 
 
-def responses(frames, robot, end):
+def responses(frames, robot, end, graded=False):
     times=[r["t"] for r in robot]
     from resume_evidence import confirmed_clear
-    primary = list(opportunities(frames,end))
-    extra = list(confirmed_clear(frames,robot,end,primary))
+    primary = list(opportunities(frames,end,graded))
+    extra = list(confirmed_clear(frames,robot,end,primary,graded))
     recovered = {r[1] for r in extra}
     for event, onset, eligible, boundary in sorted([*primary,*extra],key=lambda row:row[1]):
         row=dict(event=event,onset_s=onset,eligible_s=eligible,status="no_baseline",
@@ -151,7 +164,8 @@ def responses(frames, robot, end):
             row["status"]="no_act_feedback"
             yield row
             continue
-        if (event=="slowdown" and baseline!=1.) or (event!="slowdown" and baseline!=0.):
+        target = .5 if event == "slowdown" else SLOW_TARGETS.get(event)
+        if (target is not None and baseline <= target) or (target is None and baseline != 0.):
             row["status"]="already_changed_or_not_held"
             yield row
             continue
@@ -163,7 +177,7 @@ def responses(frames, robot, end):
                 row["status"]="feedback_gap" if row["applied_s"] is None else "applied_motion_unconfirmed"
                 break
             previous=r
-            matches = r["scale"]==.5 if event=="slowdown" else r["scale"]>0
+            matches = r["scale"]==target if target is not None else r["scale"]>0
             if row["applied_s"] is None:
                 if not matches:
                     continue
@@ -175,7 +189,7 @@ def responses(frames, robot, end):
                     break
                 row.update(status="applied",applied_s=r["t"],onset_to_applied_ms=(r["t"]-onset)*1000,
                            eligible_to_applied_ms=(r["t"]-eligible)*1000)
-                if event=="slowdown":
+                if target is not None:
                     break
                 origin=r["q"]
             elif not matches:
@@ -194,16 +208,16 @@ RESPONSE_FIELDS = ("event","onset_s","eligible_s","status","applied_s","onset_to
 LABEL_FIELDS = ("label","start_s","end_s","detector_onset_ms","onset_reason","tp","tn","fp","fn","unavailable")
 
 
-def evaluate(frames, robot, labels, start, end):
+def evaluate(frames, robot, labels, start, end, graded=False):
     scores, labeled = annotate(frames,labels)
     latency=[1000*(f["decision"]-f["t"]) for f in frames if 0<=f["decision"]-f["t"]]
     samples=[f for f in frames if f["hands"] is not None]
     scores.update(rgb_scored_frames=len(samples), rgb_hand_frames=sum(bool(f["hands"]) for f in samples),
-                  valid_zone_frames=sum(zone(f)!="unknown" for f in frames),
+                  valid_zone_frames=sum(zone(f,graded)!="unknown" for f in frames),
                   processed_fps=ratio(len(frames),end-start) if start is not None else None,
                   vision_latency_ms_p95=p95(latency))
-    transitions=list(responses(frames,robot,end))
-    for event in ("slowdown","clear_resume","retreat_resume"):
+    transitions=list(responses(frames,robot,end,graded))
+    for event in (*(SLOW_TARGETS if graded else ("slowdown",)), "clear_resume", "retreat_resume"):
         rows=[r for r in transitions if r["event"]==event]
         passed=[r for r in rows if r["applied_s"] is not None]
         early=sum(r["status"]=="changed_before_eligible" for r in rows)
@@ -238,10 +252,11 @@ def report_rows(s):
     yield metric("속도 제어","정상 구간 TCP 평균 속도",s["normal_tcp_mm_s"],"mm/s",s["normal_motion_sample_s"])
     yield metric("속도 제어","감속 구간 TCP 평균 속도",s["slow_tcp_mm_s"],"mm/s",s["slow_motion_sample_s"])
     yield metric("속도 제어","감속/정상 실측 속도비",s["observed_speed_ratio_pct"],"%")
-    for key,name in (("slowdown","5cm 감속"),("clear_resume","손 이탈 후 자동 재개"),("retreat_resume","거리 확보 후 자동 재개")):
+    slow_events = [(f"slow{round(scale*100)}", name) for _, scale, name in BANDS if scale] if s.get("policy") == POLICY else [("slowdown","5cm 감속")]
+    for key,name in [*slow_events, ("clear_resume","손 이탈 후 자동 재개"), ("retreat_resume","거리 확보 후 자동 재개")]:
         yield metric(name,"속도 피드백 확인율",pct(s[key+"_applied_rate"]),"%",s[key+"_assessed"])
         yield metric(name,"진입·이탈 관측 → 속도 반영 P95",s[key+"_onset_to_applied_ms_p95"],"ms",s[key+"_applied"])
-        if key!="slowdown":
+        if key.endswith("_resume"):
             yield metric(name,"재개 조건 충족 전 속도 상승 관측",s[key+"_early"],"회",s[key+"_opportunities"])
             yield metric(name,"재개 조건 충족 → 엔코더 움직임 P95",s[key+"_eligible_to_motion_ms_p95"],"ms",s[key+"_movement_confirmed"])
     yield metric("1cm 정지","진입 관측 → 0% 명령 중앙값",s["to_command_ms_median"],"ms",s["to_command_ms_n"])

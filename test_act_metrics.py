@@ -24,14 +24,14 @@ class MetricsTests(unittest.TestCase):
         for index in range(61):
             t=index*.05
             q=[2048+3*min(index,19),2048,2048,2048,2048,2048]
-            factor=1 if index<6 else .5 if index<19 else 0
+            factor=1 if index<6 else .25 if index<19 else 0
             run.add("robot", t,t+.004, "RUN" if factor==1 else ("SLOW" if factor else "STOP"),
                     "",factor,factor,"ACT 추종",1,0,100,*q)
         for index in range(24):
             t=.15+index*.1
-            d=60. if index==0 else (35. if t<.8 else 8.)
+            d=260. if index==0 else (35. if t<.8 else 8.)
             run.add("vision",t,t+.02,"hand",d,d+16.,"손목",5)
-        run.add("commands",.31,.5,"ACT 추종",1)
+        run.add("commands",.31,.25,"ACT 추종",1)
         run.add("commands",.88,0.,"ACT 추종",1)
         if outcome=="completed":
             run.add("events",2.5,"complete_verified")

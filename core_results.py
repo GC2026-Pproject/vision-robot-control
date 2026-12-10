@@ -2,6 +2,7 @@
 from collections import deque
 from html import escape
 from pathlib import Path
+from proximity import BANDS, POLICY
 import json
 import math
 import os
@@ -78,13 +79,26 @@ def report(s):
     yield row("작업자 인식","손 검출 재현율",pct(s.get("worker_recall")),"%",f"손 있음 {tp+fn}프레임","독립 라벨 1 기준" if tp+fn else "손 있음 라벨의 유효 프레임 없음")
     both = tp+fn>0 and tn+fp>0
     yield row("작업자 인식","손 검출 F1",pct(s.get("worker_f1")) if both else None,"%",f"있음 {tp+fn} · 없음 {tn+fp}프레임","독립 라벨 0·1 기준" if both else "두 라벨 모두 유효 프레임 필요")
-    for key,label in (("normal","정상"),("slow","감속")):
+    speed_names = [("normal", "정상"), ("slow", "감속")]
+    if s.get("policy") == POLICY:
+        speed_names.extend((f"slow{round(scale*100)}", label) for _, scale, label in BANDS if scale)
+    for key,label in speed_names:
         seconds=s.get(key+"_motion_sample_s",0)
         yield row("속도 제어",label+" 구간 TCP 평균 속도",s.get(key+"_tcp_mm_s"),"mm/s",f"{seconds:.2f}초","엔코더로 계산한 이동거리 ÷ 측정 시간" if seconds else "해당 속도의 연속 추종 표본 없음")
     ratio=s.get("observed_speed_ratio_pct")
     yield row("속도 제어","감속 / 정상 실측 속도비",ratio,"%","","두 구간 평균 속도의 비" if ratio is not None else "두 구간의 속도 필요")
-    slows=s.get("slowdown_applied",0)
-    yield row("5 cm 감속","진입 → 감속 피드백 P95",s.get("slowdown_onset_to_applied_ms_p95"),"ms",f"{slows}건","제어기 50% 적용 피드백" if slows else "새 감속 전환 확인 없음")
+    if s.get("policy") == POLICY:
+        for mm, scale, label in BANDS:
+            if scale == 0:
+                continue
+            prefix = f"slow{round(scale*100)}"
+            n = s.get(prefix+"_applied", 0)
+            yield row(label, f"{label} ({mm//10} cm) 진입 → {scale:.0%} 피드백 P95",
+                      s.get(prefix+"_onset_to_applied_ms_p95"), "ms", f"{n}건",
+                      "해당 제어기 비율 적용 확인" if n else "새 감속 전환 확인 없음")
+    else:
+        slows=s.get("slowdown_applied",0)
+        yield row("5 cm 감속","진입 → 감속 피드백 P95",s.get("slowdown_onset_to_applied_ms_p95"),"ms",f"{slows}건","제어기 50% 적용 피드백" if slows else "새 감속 전환 확인 없음")
     pairs=s.get("act_feedback_pairs",0)
     inter=s.get("stop_scale_intervals",0)
     yield row("정지 시간","제어기 0% 적용 시간",s.get("stop_scale_s") if pairs else None,"초",f"연속 표본쌍 {inter}개","0% 피드백이 연속된 시간 합계" if pairs else "ACT 피드백 없음")
@@ -136,7 +150,7 @@ def latest(root):
 
 
 def chart(figure, rows):
-    fig=figure(figsize=(12,8),facecolor="white")
+    fig=figure(figsize=(12,max(8,.43*(len(rows)+1))),facecolor="white")
     ax=fig.subplots()
     ax.axis("off")
     ax.set_title("ACT 회차 평가 결과",loc="left",fontsize=20,pad=12)

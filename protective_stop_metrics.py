@@ -1,5 +1,5 @@
 """Offline corroboration of a partial-depth preventive stop, separate from true-distance latency."""
-from proximity import STOP_MM
+from proximity import stop_distance
 from bisect import bisect_left, bisect_right
 from statistics import median
 
@@ -29,7 +29,7 @@ def encoder_still(samples, command, limit, times):
     return None
 
 
-def protective_holds(vision, robot, commands, motion, end):
+def protective_holds(vision, robot, commands, motion, end, graded=False):
     frames=sorted(vision,key=lambda f:f["decision"])
     decisions=[f["decision"] for f in frames]
     feedback=sorted(robot,key=lambda r:float(r["received_s"]))
@@ -44,15 +44,15 @@ def protective_holds(vision, robot, commands, motion, end):
         if j<0 or on-decisions[j]>MAX_GAP:
             continue
         frame=frames[j]
-        if frame["kind"]!="hand_bound" or frame["d"] is None or frame["d"]>=STOP_MM:
+        if frame["kind"]!="hand_bound" or frame["d"] is None or not stop_distance(frame["d"], graded):
             continue
         # Trace a consecutive group of low bounds back to its first frame.
-        while j and frames[j-1]["kind"]=="hand_bound" and frames[j-1]["d"] is not None and frames[j-1]["d"]<STOP_MM and frames[j]["t"]-frames[j-1]["t"]<=MAX_GAP:
+        while j and frames[j-1]["kind"]=="hand_bound" and frames[j-1]["d"] is not None and stop_distance(frames[j-1]["d"], graded) and frames[j]["t"]-frames[j-1]["t"]<=MAX_GAP:
             j-=1
         first=frames[j]
         before=frames[j-1] if j else None
         known_entry=(before is not None and 0<first["t"]-before["t"]<=MAX_GAP and
-                     (before["kind"]=="clear" or (before["kind"] in ("hand","hand_bound") and before["d"] is not None and before["d"]>=STOP_MM)))
+                     (before["kind"]=="clear" or (before["kind"] in ("hand","hand_bound") and before["d"] is not None and not stop_distance(before["d"], graded))))
         i=bisect_right(received,first["decision"])-1
         if i<0 or first["decision"]-received[i]>MAX_GAP:
             continue

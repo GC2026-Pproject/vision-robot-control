@@ -372,8 +372,8 @@ def demo(ui):
     while True:
         now = time.monotonic()
         t = (now-t0) % 26
-        kind, d = ("clear", None) if t < 8 or t >= 17 else (
-            ("hand", .07) if t < 10 else ("hand", .035) if t < 13 else ("hand", .007) if t < 15 else ("hand", .07))
+        kind, d = ("clear", None) if t < 6 or t >= 17 else (
+            ("hand", .15) if t < 8 else ("hand", .075) if t < 10 else ("hand", .035) if t < 13 else ("hand", .007) if t < 15 else ("hand", .07))
         distances = None if d is None else dict(gripper=d, measured=d+.016, gripper_link="집게 왼쪽")
         gate.observation(now, kind, distances, "", now)
         s = gate.view(now)

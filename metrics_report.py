@@ -1,5 +1,5 @@
-"""Generate 5/1 cm ACT reports from saved telemetry. No robot or GPU connection."""
-from proximity import STOP_MM
+"""Generate gripper-proximity ACT reports from saved telemetry. No robot or GPU connection."""
+from proximity import BANDS, LEGACY_POLICY, POLICY, stop_distance
 import argparse
 from bisect import bisect_left, bisect_right
 import csv
@@ -48,7 +48,7 @@ def motion_rows(rows, start, end):
     from hand_distance import ArmEnvelope
     arm = ArmEnvelope(ROOT/"models/mujoco/omx/scene.xml")
     motion = []
-    totals = {1.: [0.,0.], .5: [0.,0.]}
+    totals = {scale: [0.,0.] for scale in (1., .75, .5, .25)}
     for row in rows:
         t = float(row["t_s"])
         if motion and t <= motion[-1]["t"]:
@@ -73,30 +73,30 @@ def motion_rows(rows, start, end):
     return motion, totals
 
 
-def close_episodes(vision):
+def close_episodes(vision, graded=False):
     """An entry requires a valid preceding outside frame; end on loss, exit, or a gap."""
     previous = None
     entry = None
     for frame in vision:
         valid = frame["kind"] == "hand" and frame["d"] is not None
-        close = valid and frame["d"] < STOP_MM
+        close = valid and stop_distance(frame["d"], graded)
         gap = previous is None or frame["t"]-previous["t"] > GAP
         if entry is not None and (not close or gap):
             yield entry, min(previous["t"]+GAP, frame["t"])
             entry = None
         if close and not gap and entry is None and (previous["kind"] == "clear" or
-                (previous["kind"]=="hand" and previous["d"] is not None and previous["d"] >= STOP_MM)):
+                (previous["kind"]=="hand" and previous["d"] is not None and not stop_distance(previous["d"], graded))):
             entry = frame["t"]
         previous = frame
     if entry is not None:
         yield entry, previous["t"]+GAP
 
 
-def stop_rows(vision, commands, motion, end):
+def stop_rows(vision, commands, motion, end, graded=False):
     times = [m["t"] for m in motion]
     vt = [v["t"] for v in vision]
     ct = [c[0] for c in commands]
-    for start, finish in close_episodes(vision):
+    for start, finish in close_episodes(vision, graded):
         finish = min(finish,end)
         result = dict(entry_s=start, command_s=None, encoder_still_s=None, to_command_ms=None,
                       to_still_ms=None, estimated_clearance_at_still_mm=None, status="no_new_zero_command")
@@ -176,8 +176,9 @@ from core_results import FIELDS as CORE_FIELDS, VERSION, core_measures, publish,
 def summarize(folder, on_ready=None):
     folder=Path(folder)
     run=json.loads((folder/"run.json").read_text(encoding="utf-8"))
-    if run.get("policy") != "gripper-5-1":
+    if run.get("policy") not in (POLICY, LEGACY_POLICY):
         raise ValueError("2차 개선 그리퍼 회차만 집계할 수 있습니다.")
+    graded = run["policy"] == POLICY
     if run["status"] == "recording":
         raise ValueError("기록이 끝나지 않았습니다. 작업 종료 후 집계하세요.")
     marks={r["event"]:float(r["t_s"]) for r in read(folder,"events")}
@@ -197,19 +198,28 @@ def summarize(folder, on_ready=None):
     trajectory=[dict(t_s=m["t"],x_mm=m["xyz"][0],y_mm=m["xyz"][1],z_mm=m["xyz"][2],
                      tcp_mm_s=m["speed"],controller_scale=m["scale"],active_act=int(m["active"])) for m in motion]
     write(folder,"motion",("t_s","x_mm","y_mm","z_mm","tcp_mm_s","controller_scale","active_act"),trajectory)
-    stops=list(stop_rows(vision,commands,motion,end))
+    stops=list(stop_rows(vision,commands,motion,end,graded))
     write(folder,"stops",("entry_s","command_s","encoder_still_s","to_command_ms","to_still_ms",
                           "estimated_clearance_at_still_mm","status"),stops)
     result=dict(policy=run["policy"],run_id=folder.name,status=run["status"],act_started=start is not None,
                 success="complete_verified" in marks,act_duration_s=None if start is None else end-start,
                 preparation_and_act_s=None if "home_start" not in marks else end-marks["home_start"],
                 recording_dropped=run["dropped_rows"], vision_samples=len(vision), observed_close_entries=len(stops),
-                slowdown_commands=sum(s==.5 and active for _,s,active in commands),
+                slowdown_commands=sum(0 < s < 1 and active for _,s,active in commands),
                 stop_commands=sum(s==0 and active for _,s,active in commands))
-    for scale,name in [(1.,"normal"),(.5,"slow")]:
+    speed_names = [(1., "normal")]
+    if graded:
+        speed_names.extend((scale, f"slow{round(scale*100)}") for _, scale, _ in BANDS if scale)
+    else:
+        speed_names.append((.5, "slow"))
+    for scale, name in speed_names:
         length,seconds=totals.get(scale,(0,0))
         result[name+"_tcp_mm_s"]=length/seconds if seconds else None
         result[name+"_motion_sample_s"]=seconds
+    if graded:
+        seconds = sum(v[1] for k, v in totals.items() if k < 1)
+        length = sum(v[0] for k, v in totals.items() if k < 1)
+        result.update(slow_motion_sample_s=seconds, slow_tcp_mm_s=length/seconds if seconds else None)
     slow,normal=result["slow_tcp_mm_s"],result["normal_tcp_mm_s"]
     result["observed_speed_ratio_pct"]=100*slow/normal if normal and slow is not None else None
     for field in ("to_command_ms","to_still_ms"):
@@ -228,9 +238,9 @@ def summarize(folder, on_ready=None):
     labels=[dict(r,start_s=max(float(r["start_s"]),start),end_s=min(float(r["end_s"]),end))
             for r in labels if r["label"] in ("worker_present","worker_absent") and start is not None
             and float(r["end_s"])>start and float(r["start_s"])<end]
-    scores, labeled, transitions=evaluate(vision,instances,labels,start,end)
+    scores, labeled, transitions=evaluate(vision,instances,labels,start,end,graded)
     from protective_stop_metrics import protective_holds, summarize_holds, evaluation_rows, FIELDS
-    holds=list(protective_holds(vision,robot,commands,motion,end))
+    holds=list(protective_holds(vision,robot,commands,motion,end,graded))
     write(folder,"protective_holds",FIELDS,holds)
     result.update(summarize_holds(holds))
     result.update(scores)
@@ -262,7 +272,7 @@ def aggregate(root):
     rows=[]
     for f in sorted(root.glob("*/summary.json")):
         source_run = f.with_name("run.json")
-        if not source_run.is_file() or json.loads(source_run.read_text(encoding="utf-8-sig")).get("policy") != "gripper-5-1":
+        if not source_run.is_file() or json.loads(source_run.read_text(encoding="utf-8-sig")).get("policy") not in (POLICY, LEGACY_POLICY):
             continue
         label_files = (f.parent/"reference.csv", f.parent/"observer.csv")
         cached = json.loads(f.read_text(encoding="utf-8"))
@@ -283,7 +293,7 @@ def aggregate(root):
         raise ValueError("집계할 완료 기록이 없습니다.")
     combined = []
     for item in rows:
-        rec={"회차":item.get("회차") or item["run_id"],"저장 폴더":item["run_id"]}
+        rec={"회차":item.get("회차") or item["run_id"],"저장 폴더":item["run_id"],"거리 정책":item.get("policy")}
         if item.get("core_version")==VERSION:
             for metric in core_report(item):
                 name=metric["지표"] + (" ("+metric["단위"]+")" if metric["단위"] else "")
@@ -301,7 +311,7 @@ def aggregate(root):
     tp,tn,fp,fn=(sum(r.get("worker_"+k,0) for r in attempts) for k in ("tp","tn","fp","fn"))
     counts.update(worker_tp=tp,worker_tn=tn,worker_fp=fp,worker_fn=fn, worker_precision=ratio(tp,tp+fp),
                   worker_recall=ratio(tp,tp+fn),worker_f1=ratio(2*tp,2*tp+fp+fn),worker_accuracy=ratio(tp+tn,tp+tn+fp+fn))
-    for category in ("slowdown","clear_resume","retreat_resume"):
+    for category in ("slowdown","slow25","slow50","slow75","clear_resume","retreat_resume"):
         applied=sum(r.get(category+"_applied",0) for r in attempts)
         assessed=sum(r.get(category+"_assessed",0) for r in attempts)
         counts.update({category+"_applied":applied, category+"_assessed":assessed,category+"_applied_rate":ratio(applied,assessed)})

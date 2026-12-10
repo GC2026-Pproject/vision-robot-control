@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+from proximity import BANDS, POLICY
 import queue
 import sys
 import threading
@@ -42,7 +43,7 @@ class ActRun:
         self.closed = False
         self.lock = threading.Lock()
         self.error = None
-        self.run_data = dict(version="2차 개선", policy="gripper-5-1", slow_mm=50, stop_mm=10, distance_margin_mm=16, run_name=label.title, run_number=label.number, started_kst=label.started.isoformat(), started_utc=self.started.isoformat(), status="recording",
+        self.run_data = dict(version="2차 개선", policy=POLICY, speed_bands=[dict(max_mm=mm, scale=scale) for mm, scale, _ in BANDS], stop_mm=10, distance_margin_mm=16, run_name=label.title, run_number=label.number, started_kst=label.started.isoformat(), started_utc=self.started.isoformat(), status="recording",
                              monotonic_origin_s=self.origin, pid=os.getpid())
         save_json(self.folder/"run.json", self.run_data)
         (self.folder/"reference.csv").write_text("label,start_s,end_s,distance_mm\n",encoding="utf-8")

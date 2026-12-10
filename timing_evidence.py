@@ -1,11 +1,12 @@
 """Summarize only measured intervals; retain reasons when a latency has no sample."""
-from proximity import STOP_MM
+from proximity import stop_distance, POLICY
 from collections import Counter
 from statistics import median
 
 
 def summarize_time(result, vision, motion, labels, stops, transitions, start, end, gap):
     total = None if start is None else end-start
+    graded = result.get("policy") == POLICY
     stop_seconds = 0.
     stop_intervals = 0
     for a,b in zip(motion, motion[1:]):
@@ -35,8 +36,8 @@ def summarize_time(result, vision, motion, labels, stops, transitions, start, en
                 "encoder_estimate":"엔코더 정지 확인"}
     stop_counts = Counter(stop_names.get(r["status"],r["status"]) for r in stops)
     if not stop_counts:
-        near_count = sum(f["kind"]=="hand" and f["d"] is not None and f["d"]<STOP_MM for f in vision)
-        stop_counts[f"1 cm 미만 완전 관측 {near_count}프레임, 바깥에서 안쪽으로 진입한 시점 미확인"]=0
+        near_count = sum(f["kind"]=="hand" and f["d"] is not None and stop_distance(f["d"], graded) for f in vision)
+        stop_counts[f"정지 구간 완전 관측 {near_count}프레임, 바깥에서 안쪽으로 진입한 시점 미확인"]=0
     add("1 cm 진입 → 엔코더 정지",stop_counts)
     names={"different_resume_reason":"양의 속도 피드백에서 손 미검출 재개 사유 미확인","no_baseline":"손 이탈 직전 피드백 없음","no_act_feedback":"ACT 피드백 없음",
            "already_changed_or_not_held":"이탈 시점에 제어기 0% 미확인","censored":"관찰 구간이 응답 확인 전에 끝남",
@@ -45,8 +46,8 @@ def summarize_time(result, vision, motion, labels, stops, transitions, start, en
            "no_response_within_2s":"재개 가능 시점부터 2초 안에 속도 반영 없음"}
     clear=Counter(names.get(r["status"],r["status"]) for r in transitions if r["event"]=="clear_resume")
     if not clear:
-        near=any(f["kind"]=="hand" and f["d"] is not None and f["d"]<STOP_MM for f in vision)
-        clear["1 cm 미만 완전 관측 없음" if not near else "정지 후 연속 손 미검출 재개 조건을 확인할 구간 없음"]=0
+        near=any(f["kind"]=="hand" and f["d"] is not None and stop_distance(f["d"], graded) for f in vision)
+        clear["정지 구간 완전 관측 없음" if not near else "정지 후 연속 손 미검출 재개 조건을 확인할 구간 없음"]=0
     add("손 이탈 → 재개 속도 반영",clear)
     return rows
 
