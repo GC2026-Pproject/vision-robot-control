@@ -1,4 +1,5 @@
 """Appended to the v6 ROS bridge in the follower container; Gate is supplied by the host."""
+from bisect import bisect_right
 import queue
 import threading
 import time
@@ -6,13 +7,46 @@ import time
 TERMINAL_STATES = (4, 5, 6)  # SUCCEEDED, CANCELED, ABORTED
 RESULT_RECHECK_S = 0.75
 WAYPOINT_RESULT_S = 3.0
-WINDOW_POINTS = 4  # At 20 Hz, 0.20 s of trajectory time per ROS action.
+RAMP_UP_S = 0.45
+
+
+def trajectory_points(path, dt, ease):
+    """Retime the ACT samples without moving their joint targets. Home is already profiled."""
+    length = len(path) * dt
+    ramp = min(.20, length / 2) if ease else 0
+    times = []
+    for i in range(1, len(path) + 1):
+        s = i * dt
+        if s < ramp / 2:
+            t = math.sqrt(2 * ramp * s)
+        elif s > length - ramp / 2:
+            t = length + ramp - math.sqrt(2 * ramp * max(0, length - s))
+        else:
+            t = s + ramp / 2
+        times.append(t)
+    points = []
+    for i, row in enumerate(path):
+        velocity = [0.] * len(row)
+        if 0 < i < len(path) - 1:
+            left_dt, right_dt = times[i] - times[i-1], times[i+1] - times[i]
+            for joint, position in enumerate(row):
+                left = (position - path[i-1][joint]) / left_dt
+                right = (path[i+1][joint] - position) / right_dt
+                if left * right > 0:
+                    central = (path[i+1][joint] - path[i-1][joint]) / (left_dt + right_dt)
+                    # Bound cubic interpolation in flat or sharply turning segments.
+                    velocity[joint] = math.copysign(min(abs(central), 3*abs(left), 3*abs(right)), central)
+        points.append(JointTrajectoryPoint(positions=row, velocities=velocity,
+                                           time_from_start=Duration(seconds=times[i]).to_msg()))
+    return times, points
 
 
 class GuardedFollower(Follower):
     def __init__(self):
         super().__init__()
-        self.gate = WorkspaceGate()
+        self.gate = WorkspaceGate(DistancePolicy(**globals().get('POLICY_OPTIONS', {})))
+        self.ramp_target = None
+        self.point_times = []
         self.lock = threading.Lock()
         self.requests = queue.Queue()
         self.closed = threading.Event()
@@ -22,7 +56,7 @@ class GuardedFollower(Follower):
         self.total = 0
         self.active = False
         self.speed_pub = None
-        self.completed_window = False
+        self.completed_goal = False
 
     def receive(self):
         try:
@@ -112,8 +146,20 @@ class GuardedFollower(Follower):
             if self.scale_ready and not matches:
                 raise RuntimeError("다른 속도 입력이 팔로워 제어기 설정을 변경했습니다")
             self.scale_ready = matches
-        if desired < self.requested_scale or (desired != self.requested_scale and self.scale_ready):
-            self.publish_scale(desired)
+        now = time.monotonic()
+        if desired <= self.requested_scale:
+            self.ramp_target = None
+            if desired < self.requested_scale:
+                self.publish_scale(desired)
+        else:
+            if desired != self.ramp_target:
+                self.ramp_target = desired
+                self.ramp_start, self.ramp_origin = now, self.requested_scale
+            u = min(1., (now - self.ramp_start) / RAMP_UP_S)
+            weight = 2*u*u if u < .5 else 1 - 2*(1-u)**2
+            factor = desired if u == 1 else self.ramp_origin + (desired-self.ramp_origin)*weight
+            if self.scale_ready and (u == 1 or factor - self.requested_scale >= .01):
+                self.publish_scale(factor)
         if not self.scale_ready and time.monotonic() - self.scale_sent_at > 0.6:
             raise RuntimeError(f"팔로워 제어기 속도 {self.requested_scale:.0%} 반영 미확인")
 
@@ -131,6 +177,7 @@ class GuardedFollower(Follower):
         futures = [handle.get_result_async()]
         elapsed = 0.0
         last = time.monotonic()
+        nominal = self.point_times[-1] if self.point_times else 0.
         terminal_since = None
         try:
             while True:
@@ -145,8 +192,9 @@ class GuardedFollower(Follower):
                 self.sample()
                 now = time.monotonic()
                 # Count controller trajectory time. A hand or missing vision may pause it indefinitely.
-                if self.scale_ready:
-                    elapsed += (now - last) * self.requested_scale
+                elapsed += (now - last) * self.latest['held'].speed_scaling_factor
+                if self.point_times:
+                    self.cursor = min(self.total - 1, bisect_right(self.point_times, elapsed))
                 last = now
                 if handle.status == 3:
                     self.sync_scale(0.0)
@@ -157,10 +205,10 @@ class GuardedFollower(Follower):
                         terminal_since = now
                     require(now - terminal_since < WAYPOINT_RESULT_S,
                             f"ROS 상태 {handle.status} · 동일 목표의 최종 결과 미수신")
-                if len(futures) == 1 and (elapsed > RESULT_RECHECK_S or
+                if len(futures) == 1 and (elapsed > nominal + RESULT_RECHECK_S or
                                          (terminal_since is not None and now - terminal_since > RESULT_RECHECK_S)):
                     futures.append(handle.get_result_async())
-                require(elapsed < WAYPOINT_RESULT_S,
+                require(elapsed < nominal + WAYPOINT_RESULT_S,
                         f"{self.phase} 목표 {self.cursor + 1}/{self.total} · ROS 목표 완료 시간 초과")
         finally:
             for future in futures:
@@ -179,30 +227,31 @@ class GuardedFollower(Follower):
         self.phase, self.total, self.cursor = req["phase"], len(path), 0
         handle = None
         try:
-            while self.cursor < self.total:
+            self.point_times, points = trajectory_points(path, dt, self.phase != "시작 자세")
+            while True:
                 self.sample()
-                if not self.vision_speed(can_advance=False) or not self.scale_ready:
-                    continue
-                goal = FollowJointTrajectory.Goal()
-                goal.trajectory.joint_names = NAMES
-                window = path[self.cursor:self.cursor + WINDOW_POINTS]
-                for index, row in enumerate(window, 1):
-                    point = JointTrajectoryPoint(positions=row)
-                    point.time_from_start = Duration(seconds=index * dt).to_msg()
-                    goal.trajectory.points.append(point)
-                self.completed_window = False
-                handle = self.wait(self.action.send_goal_async(goal), 1.0)
-                require(handle.accepted, "Controller refused waypoint")
-                self.active = True
-                self.confirm_waypoint(handle)
-                self.active = False
-                handle = None
-                self.cursor += len(window)
-                self.completed_window = True
+                if self.vision_speed(can_advance=False) and self.scale_ready:
+                    break
+            goal = FollowJointTrajectory.Goal()
+            goal.trajectory.joint_names = NAMES
+            goal.trajectory.points = points
+            self.completed_goal = False
+            acceptance = self.action.send_goal_async(goal)
+            deadline = time.monotonic() + 1.0
+            while not acceptance.done():
+                self.sample()
+                self.vision_speed(can_advance=False)
+                require(time.monotonic() < deadline, "Controller did not accept trajectory in time")
+            handle = acceptance.result()
+            require(handle.accepted, "Controller refused trajectory")
+            self.active = True
+            self.confirm_waypoint(handle)
+            self.cursor = self.total
+            self.completed_goal = True
         except BaseException:
             # An explicit shutdown or a fault also stops the single outstanding action.
             # Never restore nonzero scaling after an unconfirmed termination.
-            self.completed_window = False
+            self.completed_goal = False
             try:
                 self.publish_scale(0.0)
             finally:
@@ -210,6 +259,7 @@ class GuardedFollower(Follower):
                     self.wait(handle.cancel_goal_async(), 1.0)
             raise
         finally:
+            self.point_times = []
             self.active = False
         self.phase = "대기"
         return self.sample()
@@ -233,7 +283,7 @@ def guarded_main():
         print("OMX " + json.dumps({"error": str(exc)}), flush=True)
         raise
     finally:
-        if node.closed.is_set() and node.completed_window and node.requested_scale != node.initial_scale:
+        if node.closed.is_set() and node.completed_goal and node.requested_scale != node.initial_scale:
             node.publish_scale(node.initial_scale)
         node.destroy_node()
         rclpy.try_shutdown()

@@ -21,7 +21,7 @@ def confirmed_clear(frames, robot, end, existing, graded=False):
             j += 1
         start = f["t"]
         limit = min(end, frames[j-1]["t"]+MAX_GAP, frames[j]["t"] if j<len(frames) else end)
-        eligible = next((v["t"] for v in frames[i:j] if v["t"]-start+1e-9 >= CLEAR_SECONDS),None)
+        eligible = next((v["t"] for v in frames[i:j] if v["t"]-start+1e-9 >= getattr(graded, "clear_seconds", CLEAR_SECONDS)),None)
         # A timer restart inside a pre-existing clear period is not a new disappearance.
         if (near is not None and i and frames[i-1]["kind"] in ("hand","hand_bound","unmeasured_hand")
                 and eligible is not None and not any(start<=t<limit for t in recorded)):

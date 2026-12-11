@@ -1,7 +1,7 @@
 """Make shareable figures from an OMX evaluation.csv and optional recorded telemetry."""
 import argparse
 import json
-from proximity import BANDS, POLICY
+from proximity import DistancePolicy, POLICY
 import csv
 import math
 import os
@@ -203,13 +203,15 @@ def timeline(figure, folder):
     dots(upper,full,.1,"판정 거리",TEAL,"o",9)
     dots(upper,partial,.1,"부분 관측의 거리 하한",AMBER,"^",14)
     metadata = folder/"run.json"
-    graded = metadata.is_file() and json.loads(metadata.read_text(encoding="utf-8-sig")).get("policy") == POLICY
+    run = json.loads(metadata.read_text(encoding="utf-8-sig")) if metadata.is_file() else {}
+    policy = DistancePolicy.from_run(run)
+    graded = run.get("policy") == POLICY
     if graded:
-        for mm, scale, name in BANDS[1:]:
+        for mm, scale, name in policy.bands[1:]:
             upper.axhline(mm/10, color=AMBER, linewidth=1, linestyle="--", label=f"{mm//10} cm {name}")
     else:
         upper.axhline(5,color=AMBER,linewidth=1,linestyle="--",label="5 cm 감속")
-    upper.axhline(1,color="#ad4e4c",linewidth=1,linestyle=":",label="1 cm 정지")
+    upper.axhline(policy.stop_mm/10,color="#ad4e4c",linewidth=1,linestyle=":",label=f"{policy.stop_mm/10:g} cm 정지")
     upper.set_ylim(bottom=0); upper.set_ylabel("판정 거리 (cm)")
     if not full and not partial:
         upper.text(.5,.52,"유효한 거리 표본 없음",transform=upper.transAxes,ha="center",color=MUTED)

@@ -13,7 +13,7 @@ import threading
 import time
 
 from dashboard import Dashboard
-from proximity import WorkspaceGate
+from proximity import DistancePolicy, WorkspaceGate
 
 ROOT = Path(__file__).resolve().parent
 SCENE = ROOT / "models/mujoco/omx/scene.xml"
@@ -49,7 +49,7 @@ class Bridge:
             self.replies.put({"error": "팔로워 ROS 연결이 종료되었습니다"})
 
     def disconnect(self):
-        self.camera.stop.set()
+        self.camera.shutdown()
         with self.lock:
             if not self.proc.stdin.closed:
                 self.proc.stdin.close()
@@ -173,7 +173,7 @@ def serial_monitor(cam, ui, port_path):
     import fcntl
     import termios
     from dynamixel_sdk import GroupSyncRead, PacketHandler, PortHandler
-    gate = WorkspaceGate()
+    gate = WorkspaceGate(cam.preflight.policy)
     guard = threading.Lock()
     class Observer:
         def vision(self, stamp, kind, distance, link):
@@ -207,7 +207,7 @@ def serial_monitor(cam, ui, port_path):
             cam.stop.wait(.03)
         raise RuntimeError(cam.error)
     finally:
-        cam.stop.set()
+        cam.shutdown()
         port.closePort()
 
 
@@ -266,11 +266,12 @@ def work(args, ui, stage):
             raise RuntimeError("다른 OMX 프로그램이 팔로워를 사용 중입니다. 실행 중인 다른 ACT 또는 모니터 터미널을 확인하세요.") from exc
         stage("Astra 카메라와 손 검출기 시작 중")
         cam.start()
-        stack.callback(cam.stop.set)
+        stack.callback(cam.shutdown)
         if not connect_follower(cam, ui, docker, port, args.monitor, stage):
             return
         base = text("ros_follower_bridge.py").partition('if __name__ == "__main__":')[0]
-        code = base + f"\nEMIT_METRICS = {bool(args.live)}\n" + text("proximity.py") + "\n" + text("guard_bridge.py")
+        policy_options = dict(preset=args.distance_preset, clear_seconds=args.clear_seconds, scope=args.link_scope)
+        code = base + f"\nPOLICY_OPTIONS = {policy_options!r}\nEMIT_METRICS = {bool(args.live)}\n" + text("proximity.py") + "\n" + text("guard_bridge.py")
         proc = stack.enter_context(pipe(docker + ["exec", "-i", NAME, "/bin/bash", "-c",
                                                  SETUP+'python3 -u -c "$1"', "bridge", code]))
         bridge = Bridge(proc, cam, ui)
@@ -364,8 +365,8 @@ def follow_act(cam, bridge, ui, limits, gpu, interval):
         last = time.monotonic()
 
 
-def demo(ui):
-    gate = WorkspaceGate()
+def demo(ui, policy=None):
+    gate = WorkspaceGate(policy)
     t0 = last = time.monotonic()
     elapsed = 0.0
     ui.mark(source="모의 데모 · 장비 미연결", gpu="모의 입력", vision="모의 손 거리")
@@ -387,9 +388,9 @@ def demo(ui):
 
 
 @contextmanager
-def record_act(ui, report):
+def record_act(ui, report, settings=None):
     from act_metrics import ActRun
-    run = ActRun()
+    run = ActRun(settings=settings) if settings else ActRun()
     ui.metrics = run
     def announce(message):
         print(message, flush=True)
@@ -434,7 +435,18 @@ def main():
     p.add_argument("--remote-model", default=model)
     p.add_argument("--ui-port", type=int, default=8765)
     p.add_argument("--panel-fd", type=int, help=argparse.SUPPRESS)
+    p.add_argument("--num-hands", type=int, choices=(1, 2), default=1)
+    p.add_argument("--hand-points", choices=("tips", "tips-palm"), default="tips-palm")
+    p.add_argument("--link-scope", choices=("arm", "gripper"), default="arm")
+    p.add_argument("--distance-preset", choices=("standard", "wide"), default="standard")
+    p.add_argument("--clear-seconds", type=float, default=3.)
     args = p.parse_args()
+    args.settings = {name: getattr(args, name) for name in
+                     ("num_hands", "hand_points", "link_scope", "distance_preset", "clear_seconds")}
+    try:
+        args.policy = DistancePolicy.from_run(args.settings)
+    except ValueError as exc:
+        p.error(str(exc))
     notify = os.fdopen(args.panel_fd, "w", encoding="utf-8") if args.panel_fd is not None else None
     def report(key, value):
         if notify:
@@ -457,7 +469,7 @@ def main():
         print(f"Ubuntu 작업 모니터  http://127.0.0.1:{ui.server.server_port}", flush=True)
         if args.live or args.home or args.launch or args.monitor:
             try:
-                with record_act(ui, report) if args.live else nullcontext():
+                with record_act(ui, report, args.settings) if args.live else nullcontext():
                     work(args, ui, lambda value: report("stage", value))
             except Exception as exc:
                 report("error", str(exc) or type(exc).__name__)
@@ -483,7 +495,7 @@ def main():
                 time.sleep(1)
         else:
             with ui.time_task():
-                demo(ui)
+                demo(ui, args.policy)
     except KeyboardInterrupt:
         if args.panel_fd is not None:
             raise SystemExit(130)

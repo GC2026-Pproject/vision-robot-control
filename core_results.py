@@ -2,7 +2,7 @@
 from collections import deque
 from html import escape
 from pathlib import Path
-from proximity import BANDS, POLICY
+from proximity import DistancePolicy, BANDS, POLICY
 import json
 import math
 import os
@@ -67,6 +67,7 @@ def core_measures(s, motion, transitions, start, end, gap):
 
 
 def report(s):
+    policy = DistancePolicy.from_run(s)
     def row(group, name, value, unit, sample, status=""):
         return dict(zip(FIELDS,(group,name,round(value,4) if isinstance(value,float) else value,unit,sample,status)))
     def pct(x):
@@ -88,7 +89,7 @@ def report(s):
     ratio=s.get("observed_speed_ratio_pct")
     yield row("속도 제어","감속 / 정상 실측 속도비",ratio,"%","","두 구간 평균 속도의 비" if ratio is not None else "두 구간의 속도 필요")
     if s.get("policy") == POLICY:
-        for mm, scale, label in BANDS:
+        for mm, scale, label in policy.bands:
             if scale == 0:
                 continue
             prefix = f"slow{round(scale*100)}"
@@ -107,9 +108,9 @@ def report(s):
     yield row("정지 시간","엔코더 정지 확인 시간",hold,"초",f"{blocks}구간","0% 중 6축이 0.20초 이상 안정된 시간" if pairs else "ACT 피드백 없음")
     stops=s.get("observed_close_entries",0)
     ok=s.get("to_still_ms_n",0)
-    why="1 cm 진입 시점 미확인" if not stops else ("진입 후 엔코더 정지 미확인" if not ok else "유효 진입부터 엔코더 정지까지")
-    yield row("1 cm 정지","엔코더 정지 확인 / 진입 관측",f"{ok}/{stops}","건","",why)
-    yield row("1 cm 정지","진입 → 엔코더 정지 중앙값",s.get("to_still_ms_median"),"ms",f"{ok}건",why)
+    why=f"{policy.stop_mm/10:g} cm 진입 시점 미확인" if not stops else ("진입 후 엔코더 정지 미확인" if not ok else "유효 진입부터 엔코더 정지까지")
+    yield row(f"{policy.stop_mm/10:g} cm 정지","엔코더 정지 확인 / 진입 관측",f"{ok}/{stops}","건","",why)
+    yield row(f"{policy.stop_mm/10:g} cm 정지","진입 → 엔코더 정지 중앙값",s.get("to_still_ms_median"),"ms",f"{ok}건",why)
     seen=s.get("clear_resume_opportunities",0)
     resumed=s.get("clear_motion_confirmed_n",0)
     why="연속 손 미검출 재개 조건 관측 없음" if not seen else ("엔코더 재이동 미확인" if not resumed else "손 이탈부터 재이동까지 · 대기 시간 포함")

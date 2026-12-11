@@ -1,5 +1,5 @@
 """Generate gripper-proximity ACT reports from saved telemetry. No robot or GPU connection."""
-from proximity import BANDS, LEGACY_POLICY, POLICY, stop_distance
+from proximity import DistancePolicy, BANDS, LEGACY_POLICY, POLICY, stop_distance
 import argparse
 from bisect import bisect_left, bisect_right
 import csv
@@ -178,7 +178,7 @@ def summarize(folder, on_ready=None):
     run=json.loads((folder/"run.json").read_text(encoding="utf-8"))
     if run.get("policy") not in (POLICY, LEGACY_POLICY):
         raise ValueError("2차 개선 그리퍼 회차만 집계할 수 있습니다.")
-    graded = run["policy"] == POLICY
+    graded = DistancePolicy.from_run(run) if run["policy"] == POLICY else False
     if run["status"] == "recording":
         raise ValueError("기록이 끝나지 않았습니다. 작업 종료 후 집계하세요.")
     marks={r["event"]:float(r["t_s"]) for r in read(folder,"events")}
@@ -208,6 +208,7 @@ def summarize(folder, on_ready=None):
                 slowdown_commands=sum(0 < s < 1 and active for _,s,active in commands),
                 stop_commands=sum(s==0 and active for _,s,active in commands))
     speed_names = [(1., "normal")]
+    result.update({key: run[key] for key in ("distance_preset", "clear_seconds", "link_scope", "hand_points", "num_hands") if key in run})
     if graded:
         speed_names.extend((scale, f"slow{round(scale*100)}") for _, scale, _ in BANDS if scale)
     else:
@@ -293,7 +294,9 @@ def aggregate(root):
         raise ValueError("집계할 완료 기록이 없습니다.")
     combined = []
     for item in rows:
-        rec={"회차":item.get("회차") or item["run_id"],"저장 폴더":item["run_id"],"거리 정책":item.get("policy")}
+        rec={"회차":item.get("회차") or item["run_id"],"저장 폴더":item["run_id"],"거리 정책":item.get("distance_preset",item.get("policy")),
+             "거리 프리셋":item.get("distance_preset", "standard"), "링크 범위":item.get("link_scope", "gripper"),
+             "손 측정점":item.get("hand_points", "tips"), "미검출 재개 초":item.get("clear_seconds", 3.)}
         if item.get("core_version")==VERSION:
             for metric in core_report(item):
                 name=metric["지표"] + (" ("+metric["단위"]+")" if metric["단위"] else "")

@@ -1,7 +1,6 @@
 """One capture owner supplies original RGB to ACT and co-registered depth to vision."""
 import base64
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import sys
@@ -21,26 +20,42 @@ from proximity import WorkspaceGate, MAX_AGE
 
 
 def timed_depth_read(lib, stream):
-    started = time.monotonic()
     depth, frame_id = read_depth(lib, stream, with_id=True)
-    return depth, frame_id, started, time.monotonic()
+    if depth.shape != (480, 640):
+        raise RuntimeError("640×480 깊이 영상 수신 실패")
+    return time.monotonic(), depth, frame_id
 
 
-def read_pair(cap, lib, stream, reader, last_id):
-    stamp = time.monotonic()
-    pending = reader.submit(timed_depth_read, lib, stream)
+def read_rgb(cap, latest_depth):
+    started = time.monotonic()
     ok, color = cap.read()
-    color_at = time.monotonic()
-    depth, frame_id, depth_start, depth_at = pending.result()
-    captured_at = max(color_at, depth_at)
-    if not ok or color is None or color.shape != (480, 640, 3) or depth.shape != (480, 640):
-        raise RuntimeError("640×480 RGB-D 프레임 수신 실패")
-    sync_issue = ""
-    if frame_id == last_id:
-        sync_issue = "깊이 프레임 번호 반복"
-    elif captured_at - stamp >= .15 or abs(color_at - depth_at) >= .08 or depth_at - depth_start >= .08:
-        sync_issue = "RGB·깊이 수신 시간차"
-    return (stamp, color, depth, sync_issue, captured_at, (stamp + color_at) / 2), frame_id
+    received = time.monotonic()
+    if not ok or color is None or color.shape != (480, 640, 3):
+        raise RuntimeError("640×480 RGB 프레임 수신 실패")
+    depth_at, depth = latest_depth()
+    issue = pair_issue(received, depth_at)
+    driver_stamp = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000
+    rgb_at = driver_stamp if 0 < driver_stamp <= received and received-driver_stamp < 5 else started
+    if received - started >= .15 or received - rgb_at >= .15:
+        issue = "RGB 영상 수신 지연"
+    return started, color, depth, issue, received, rgb_at
+
+
+def read_pair(cap, lib, stream, reader, state):
+    """Compatibility entry for the buffer probe. A pending depth read never stalls RGB."""
+    if state is None:
+        state = [reader.submit(timed_depth_read, lib, stream), None, None, None]
+
+    def latest_depth():
+        pending, timestamp, pixels, last_id = state
+        if pending.done():
+            received, depth, frame_id = pending.result()
+            if frame_id != last_id:
+                timestamp, pixels, last_id = received, depth, frame_id
+            state[:] = reader.submit(timed_depth_read, lib, stream), timestamp, pixels, last_id
+        return timestamp, pixels
+
+    return read_rgb(cap, latest_depth), state
 
 
 def pose_at_frame(poses, stamp):
@@ -60,14 +75,11 @@ def pose_at_frame(poses, stamp):
     return a + (b - a) * ((stamp - before[0]) / (after[0] - before[0]))
 
 
-def prepare_depth(align, depth):
-    started = time.monotonic()
-    aligned = align.align_depth(depth)
-    usable = np.count_nonzero((aligned >= 550) & (aligned <= 3000)) > aligned.size * .05
-    return aligned, usable, time.monotonic() - started
+def pair_issue(rgb_time, depth_time):
+    return "" if depth_time is not None and abs(rgb_time - depth_time) < .05 else "RGB·깊이 수신 시간차"
 
 
-def team_measurement(hands, arm, *, rgb_ok, depth_ok):
+def team_measurement(hands, arm, *, rgb_ok, depth_ok, boxes=None):
     """Monitor the directly measured fingertips separately from the conservative clearance."""
     out = dict(counts=[], distance=None, link="", status="")
     if not rgb_ok:
@@ -88,8 +100,8 @@ def team_measurement(hands, arm, *, rgb_ok, depth_ok):
     else:
         points = np.asarray(measured_points, dtype=np.float64)
         if np.isfinite(points).all():
-            out["distance"], out["link"] = arm.nearest(points, margin_m=0.0, boxes=arm.gripper_boxes)
-            out["status"] = "일부 손끝 누락" if min(out["counts"]) < 5 else "손끝 5개 측정"
+            out["distance"], out["link"] = arm.nearest(points, margin_m=0.0, boxes=boxes if boxes is not None else arm.gripper_boxes)
+            out["status"] = "일부 손끝 누락" if any(len(h.valid_indices) < len(h.landmarks_px) for h in hands) else "손 측정점 깊이 확인"
         else:
             out["status"] = "좌표 측정 오류"
     return out
@@ -103,7 +115,12 @@ class CameraSupervisor:
         self.extrinsic = load_extrinsic(args.base_transform)
         self.align = RGBDAlignment(json.loads(args.calibration.read_text(encoding="utf-8")))
         self.arm = ArmEnvelope(scene)
+        self.num_hands = args.num_hands
+        self.include_palm = args.hand_points == "tips-palm"
+        self.boxes = self.arm.arm_boxes if args.link_scope == "arm" else self.arm.gripper_boxes
         self.lock = threading.Lock()
+        self.frame_ready = threading.Condition(self.lock)
+        self.depth_slot = None
         self.stop = threading.Event()
         self.failed = threading.Event()
         self.error = ""
@@ -111,7 +128,7 @@ class CameraSupervisor:
         self.preview_ready = threading.Condition()
         self.preview_image = None
         self.poses = deque(maxlen=60)
-        self.preflight = WorkspaceGate()
+        self.preflight = WorkspaceGate(args.policy)
 
     def start(self):
         prepare_model()
@@ -124,7 +141,7 @@ class CameraSupervisor:
         except Exception as exc:
             self.error = str(exc)
             self.failed.set()
-            self.stop.set()
+            self.shutdown()
             self.ui.mark(vision="오류", error=str(exc))
             with self.lock:
                 bridge = self.bridge
@@ -134,15 +151,41 @@ class CameraSupervisor:
                 except (ValueError, OSError):
                     pass
 
+    def shutdown(self):
+        self.stop.set()
+        with self.frame_ready:
+            self.frame_ready.notify_all()
+        with self.preview_ready:
+            self.preview_ready.notify_all()
+
+    def capture_depth(self, lib, stream):
+        previous = None
+        while not self.stop.is_set():
+            received, depth, frame_id = timed_depth_read(lib, stream)
+            if frame_id != previous:
+                with self.lock:
+                    self.depth_slot = (received, depth)
+                previous = frame_id
+
+    def latest_depth(self):
+        with self.lock:
+            return self.depth_slot or (None, None)
+
     def capture(self):
-        with open_pair() as (cap, lib, stream), ThreadPoolExecutor(max_workers=1) as reader:
+        with open_pair() as (cap, lib, stream):
             if not np.allclose(depth_rays(lib, stream), self.align.depth_rays, atol=1e-5):
                 raise RuntimeError("Astra 깊이 투영과 보정 파일이 일치하지 않습니다")
-            last_id = None
-            while not self.stop.is_set():
-                frame, last_id = read_pair(cap, lib, stream, reader, last_id)
-                with self.lock:
-                    self.raw = frame
+            reader = threading.Thread(target=self.protected, args=(lambda: self.capture_depth(lib, stream),))
+            reader.start()
+            try:
+                while not self.stop.is_set():
+                    frame = read_rgb(cap, self.latest_depth)
+                    with self.frame_ready:
+                        self.raw = frame
+                        self.frame_ready.notify()
+            finally:
+                self.shutdown()
+                reader.join()
 
     def encode_preview(self):
         while not self.stop.is_set():
@@ -161,20 +204,24 @@ class CameraSupervisor:
         window_start = None
         window_intervals = 0
         last_sent_at = None
-        with HandTracker(num_hands=2) as tracker, ThreadPoolExecutor(max_workers=1) as worker:
+        with HandTracker(num_hands=self.num_hands) as tracker:
             while not self.stop.is_set():
-                with self.lock:
+                with self.frame_ready:
+                    self.frame_ready.wait_for(lambda: self.stop.is_set() or
+                                              (self.raw is not None and self.raw[0] != processed))
+                    if self.stop.is_set():
+                        return
                     frame, bridge = self.raw, self.bridge
-                if frame is None or frame[0] == processed:
-                    self.stop.wait(0.006)
-                    continue
                 previous_stamp = processed
                 processed, color, depth, sync_issue, captured_at, rgb_at = frame
                 analysis_at = time.monotonic()
                 distance, link = None, ""
-                pending_depth = worker.submit(prepare_depth, self.align, depth)
+                sample = depth[::4, ::4] if depth is not None else None
+                depth_ok = sample is not None and np.count_nonzero((sample >= 550) & (sample <= 3000)) > sample.size * .05
+                alignment_seconds = 0.
+                detections = []
                 image = self.align.rectify_color(color)
-                grey = cv2.cvtColor(color, cv2.COLOR_BGR2GRAY)
+                grey = cv2.cvtColor(color[::4, ::4], cv2.COLOR_BGR2GRAY)
                 rgb_ok = cv2.meanStdDev(grey)[1].item() > 3
                 kind = "invalid"
                 hand_seconds = 0.0
@@ -182,10 +229,8 @@ class CameraSupervisor:
                     hand_started = time.monotonic()
                     detections = tracker.detect_pixels(image, int(processed * 1e9))
                     hand_seconds = time.monotonic() - hand_started
-                aligned, depth_ok, alignment_seconds = pending_depth.result()
                 # Joint samples may have arrived while the hand detector was processing this image.
                 with self.lock:
-                    pose = min(self.poses, key=lambda p: abs(p[0] - processed), default=None)
                     image_pose = pose_at_frame(self.poses, rgb_at)
                 depth_reports = []
                 hands = []
@@ -193,10 +238,14 @@ class CameraSupervisor:
                 timing_only_clear = rgb_ok and sync_issue == "RGB·깊이 수신 시간차" and not detections
                 if rgb_ok and depth_ok and (not sync_issue or timing_only_clear):
                     clear_kind = "rgb_clear_unsynced" if timing_only_clear else "clear"
-                    hand_started = time.monotonic()
-                    hands = tracker.attach_depth(detections, aligned, self.align.intrinsics, self.extrinsic,
-                                                 fingertips_only=True)
-                    hand_seconds += time.monotonic() - hand_started
+                    if detections:
+                        align_at = time.monotonic()
+                        aligned = self.align.align_hands(depth, detections)
+                        alignment_seconds = time.monotonic() - align_at
+                        hand_started = time.monotonic()
+                        hands = tracker.attach_depth(detections, aligned, self.align.intrinsics, self.extrinsic,
+                                                     fingertips_only=True, include_palm=self.include_palm)
+                        hand_seconds += time.monotonic() - hand_started
                     for hand_no, hand in enumerate(hands, 1):
                         for index, uv in enumerate(hand.landmarks_px):
                             if np.isfinite(uv).all() and (uv >= 0).all() and (uv < [640, 480]).all():
@@ -205,7 +254,7 @@ class CameraSupervisor:
                                 cv2.circle(image, xy, 4, (54, 207, 180) if valid else (20, 20, 255),
                                            -1 if valid else 1, cv2.LINE_AA)
                         if hand.missing_depth:
-                            depth_reports.append(f"손 {hand_no} 손끝 깊이 {len(hand.valid_indices)}/5")
+                            depth_reports.append(f"손 {hand_no} 깊이 {len(hand.valid_indices)}/{len(hand.landmarks_px)}")
                     if bridge is None:
                         kind = clear_kind if not hands else "invalid"
                         link = "시작 전 손 검출" if hands else (sync_issue or "드라이버 기동 전 시야 확인")
@@ -213,7 +262,7 @@ class CameraSupervisor:
                         link = "동기화된 관절값 없음"
                     else:
                         self.arm.update(image_pose)
-                        visible, outlines = self.arm.project(self.extrinsic, self.align.intrinsics)
+                        visible, outlines = self.arm.project(self.extrinsic, self.align.intrinsics, boxes=self.boxes)
                         if visible:
                             arm_for_frame = self.arm
                         if not visible:
@@ -223,7 +272,7 @@ class CameraSupervisor:
                         else:
                             try:
                                 distance, partial = self.arm.gripper_distance(
-                                    hands, self.extrinsic, self.align.intrinsics)
+                                    hands, self.extrinsic, self.align.intrinsics, boxes=self.boxes)
                                 link = distance["gripper_link"]
                                 kind = "hand_bound" if partial else "hand"
                             except ValueError as exc:
@@ -246,29 +295,30 @@ class CameraSupervisor:
                     kind = "unmeasured_hand"
                 # Send the gate decision before doing preview encoding.
                 if bridge is not None:
-                    bridge.vision(processed, kind, distance, link)
+                    bridge.vision(rgb_at, kind, distance, link)
                 sent_at = time.monotonic()
                 if self.terminal_diagnostics and depth_reports and (last_depth_report is None or sent_at-last_depth_report >= 1):
                     print("[손 깊이] " + " | ".join(depth_reports), flush=True)
                     last_depth_report = sent_at
                 with self.lock:
-                    self.preflight.observation(processed, kind, distance, link, time.monotonic())
+                    self.preflight.observation(rgb_at, kind, distance, link, time.monotonic())
                     before_driver = self.preflight.view(time.monotonic())
-                    if kind in ("clear", "hand", "hand_bound") and pose is not None and abs(pose[0] - processed) <= .15:
-                        self.latest = processed, color, list(pose[1])
+                    if kind in ("clear", "hand", "hand_bound") and image_pose is not None:
+                        self.latest = rgb_at, color, list(image_pose)
                     else:
                         self.latest = None
                 if bridge is None:
                     self.ui.update(dict(**before_driver, phase="비전 준비", active=False,
                                         cursor=0, total=0))
-                if self.compare_team or self.ui.metrics is not None:
-                    result = team_measurement(hands, arm_for_frame,
-                                              rgb_ok=rgb_ok and not sync_issue, depth_ok=depth_ok)
-                    if self.ui.metrics is not None:
-                        self.ui.metrics.vision(processed, sent_at, kind, distance, link, result,
-                                               len(detections) if rgb_ok else None)
-                    if self.compare_team:
-                        self.ui.mark(team_measurement=result, team_stamp=processed)
+                if self.ui.metrics is not None:
+                    counts = {"counts": [len(hand.valid_indices) for hand in hands]}
+                    self.ui.metrics.vision(rgb_at, sent_at, kind, distance, link, counts,
+                                           len(detections) if rgb_ok else None)
+                if self.compare_team:
+                    result = team_measurement(hands, arm_for_frame, rgb_ok=rgb_ok and not sync_issue,
+                                              depth_ok=depth_ok, boxes=self.boxes)
+                    result["point_count"] = 10 if self.include_palm else 5
+                    self.ui.mark(team_measurement=result, team_stamp=rgb_at)
                 with self.preview_ready:
                     self.preview_image = image
                     self.preview_ready.notify()
@@ -297,7 +347,7 @@ class CameraSupervisor:
                     window_start, window_intervals = sent_at, 0
                     summary = " ".join(f"{k}={v*1000:.0f}" for k, v in peaks.items())
                     if self.terminal_diagnostics:
-                        print(f"[비전 구간별 최대 ms] {summary}", flush=True)
+                        print(f"[비전 구간별 최대 ms] {summary} vision_fps={hz:.1f}", flush=True)
                     peaks.clear()
 
     def ready(self):

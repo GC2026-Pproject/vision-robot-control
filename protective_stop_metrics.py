@@ -63,7 +63,7 @@ def protective_holds(vision, robot, commands, motion, end, graded=False):
                  if r["phase"]=="ACT 추종" and r["mode"]=="STOP" and r["controller_scale"] and float(r["controller_scale"])==0 and "깊이 일부 누락" in r["reason"]),None)
         if fb is None:
             continue
-        inside=[f for f in frames[bisect_left(decisions,on):bisect_left(decisions,limit)] if f["kind"]=="hand" and f["d"] is not None and f["d"]<STOP_MM]
+        inside=[f for f in frames[bisect_left(decisions,on):bisect_left(decisions,limit)] if f["kind"]=="hand" and f["d"] is not None and stop_distance(f["d"], graded)]
         pre=bisect_right(mt,first["t"])-1
         moving=(pre>=0 and first["t"]-mt[pre]<=MAX_GAP and motion[pre]["active"] and
                 motion[pre]["speed"] is not None and motion[pre]["speed"]>5)
@@ -92,7 +92,7 @@ def evaluation_rows(result):
     def row(name,value,unit,n):
         return dict(zip(("항목","지표","값","단위","표본·분모"),(group,name,value,unit,n)))
     yield row("제어기 정지 확인",result["partial_depth_stops"],"회",result["stop_commands"])
-    yield row("정지 유지 중 완전 관측에서 1 cm 미만 확인",result["partial_stops_confirmed_near"],"회",result["partial_depth_stops"])
+    yield row("정지 유지 중 완전 관측에서 정지 거리 확인",result["partial_stops_confirmed_near"],"회",result["partial_depth_stops"])
     for key,name,unit in (("capture_to_command_ms","하한 프레임 읽기 시작 → 0% 명령 중앙값","ms"),
                           ("command_to_still_ms","0% 명령 → 엔코더 안정 구간 시작 중앙값","ms"),
                           ("capture_to_still_ms","하한 프레임 읽기 시작 → 엔코더 안정 구간 시작 중앙값","ms"),

@@ -92,7 +92,7 @@ class NativeControllerTest(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             node.play(dict(phase="시작 자세", interval=.05, actions=[[n*.004]*6 for n in range(1,12)]))
             self.assertEqual(node.cursor,11)
-            # A hand enters the gripper slowdown zone between waypoint groups.
+            # A hand enters the gripper slowdown zone during one continuous goal.
             def gripper_frame(clearance):
                 now = time.monotonic()
                 node.gate.observation(now, "hand", dict(gripper=clearance,
@@ -101,7 +101,7 @@ class NativeControllerTest(unittest.TestCase):
             original_gate = node.gate_state
             seen_slow = []
             def at_boundary():
-                if node.phase == "접근 시험" and node.cursor >= 4 and not node.active:
+                if node.phase == "접근 시험" and node.cursor >= 4 and node.active:
                     gate.update(gripper_frame(.035))
                 if gate["speed"] == .25:
                     seen_slow.append((node.cursor, node.latest["held"].speed_scaling_factor))

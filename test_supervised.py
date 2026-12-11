@@ -7,7 +7,7 @@ import unittest
 import urllib.request
 
 from dashboard import Dashboard
-from proximity import Gate, MAX_AGE, WorkspaceGate
+from proximity import DistancePolicy, Gate, MAX_AGE, WorkspaceGate
 
 ROOT = Path(__file__).resolve().parent
 
@@ -183,7 +183,7 @@ def check(ok,msg):
 
 
 def load_bridge():
-    scope = dict(__name__="test_bridge", Follower=object, require=check, Gate=Gate, WorkspaceGate=WorkspaceGate,
+    scope = dict(__name__="test_bridge", Follower=object, require=check, Gate=Gate, WorkspaceGate=WorkspaceGate, DistancePolicy=DistancePolicy,
                  IDS=list(range(11,17)), UNIT=math.tau/4096, math=math, NAMES=list("abcdef"),
                  JointTrajectoryPoint=lambda **kw:NS(**kw), Duration=Duration,
                  FollowJointTrajectory=NS(Goal=lambda:NS(trajectory=NS(points=[]))))
@@ -192,28 +192,51 @@ def load_bridge():
 
 
 class MotionTests(unittest.TestCase):
-    def test_speed_pause_withholds_new_goals_and_resumes_at_next_target(self):
+    def test_wait_for_clearance_then_send_one_continuous_trajectory(self):
         node = load_bridge()()
         node.limits = [(0,4095)]*6
         node.torque = node.prepare_speed_control = lambda: None
         node.sample = lambda: {}
         node.scale_ready = True
         node.requested_scale = node.initial_scale = 1.
-        speeds = iter([1., 0., 0., .5, .5])
+        speeds = iter([0., 0., .5])
         node.vision_speed = lambda **_: next(speeds)
         submitted = []
         def send(goal):
-            submitted.append([(point.positions[0],round(point.time_from_start,3))
-                              for point in goal.trajectory.points])
-            return NS(accepted=True)
+            submitted.append(goal.trajectory.points)
+            return NS(done=lambda: True, result=lambda: NS(accepted=True))
         node.action = NS(send_goal_async=send)
         node.wait = lambda future, _: future
         node.confirm_waypoint = lambda handle: None
         node.play(dict(actions=[[i*.125]*6 for i in range(1,10)], interval=.05, phase="ACT"))
-        self.assertEqual([len(group) for group in submitted], [4,4,1])
-        self.assertEqual([q for group in submitted for q,_ in group], [i*.125 for i in range(1,10)])
-        self.assertEqual([t for group in submitted for _,t in group],[.05,.1,.15,.2]*2+[.05])
+        self.assertEqual(len(submitted), 1)
+        points = submitted[0]
+        self.assertEqual([p.positions[0] for p in points], [i*.125 for i in range(1,10)])
+        self.assertEqual(points[0].velocities, [0.]*6)
+        self.assertEqual(points[-1].velocities, [0.]*6)
+        self.assertAlmostEqual(points[4].velocities[0], .125/.05)
+        times = [0.] + [p.time_from_start for p in points]
+        gaps = [b-a for a,b in zip(times,times[1:])]
+        self.assertTrue(all(gap > 0 for gap in gaps))
+        self.assertGreater(gaps[0], gaps[4])
+        self.assertGreater(gaps[-1], gaps[4])
         self.assertEqual(node.cursor,9)
+
+    def test_ramp_up_then_immediate_stop_even_without_feedback_ack(self):
+        from unittest.mock import patch
+        node = load_bridge()()
+        node.latest = {"held": NS(header=NS(stamp=NS(sec=0, nanosec=0)), speed_scaling_factor=0.)}
+        node.scale_stamp, node.scale_sent_at = 1, 0.
+        node.requested_scale, node.scale_ready = 0., True
+        def publish(factor):
+            node.requested_scale, node.scale_ready = factor, False
+            node.scale_sent_at = now
+        node.publish_scale = publish
+        for now, target, expected in [(0.,1.,0.), (.225,1.,.5), (.45,1.,1.), (.451,.25,.25), (.452,0.,0.)]:
+            with patch("time.monotonic", return_value=now):
+                node.sync_scale(target)
+            self.assertAlmostEqual(node.requested_scale, expected)
+            node.scale_ready = now < .45
 
     def test_ui_serves_demo_state(self):
         ui=Dashboard(0)

@@ -79,7 +79,7 @@ def landmark_depths(depth_mm, pixels, *, reasons=None):
 
 
 def fingertip_depths(depth_mm, pixels, *, reasons):
-    """Sample only the five endpoints. Reject isolated speckles and unsupported edges."""
+    """Sample the selected hand points. Reject isolated speckles and unsupported edges."""
     samples = np.full(len(pixels), np.nan)
     height, width = depth_mm.shape
     for index, uv in enumerate(pixels):
@@ -142,12 +142,13 @@ class HandTracker:
                 for landmarks in result.hand_landmarks]
 
     @staticmethod
-    def attach_depth(detections, depth_mm, intrinsics, base_from_camera, *, fingertips_only=False):
+    def attach_depth(detections, depth_mm, intrinsics, base_from_camera, *, fingertips_only=False, include_palm=False):
         hands = []
         for pixels in detections:
             reasons = {}
             if fingertips_only:
-                pixels = pixels[list(FINGERTIP_IDS)]
+                indices = FINGERTIP_IDS + ((0, 5, 9, 13, 17) if include_palm else ())
+                pixels = pixels[list(indices)]
                 depths = fingertip_depths(depth_mm, pixels, reasons=reasons)
             else:
                 depths = landmark_depths(depth_mm, pixels, reasons=reasons)

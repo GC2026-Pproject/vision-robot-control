@@ -1,5 +1,5 @@
 """Offline evaluation using the gripper policy recorded for each run. All times are host seconds."""
-from proximity import BANDS, POLICY, STOP_MM, SLOW_MM, distance_scale
+from proximity import DistancePolicy, BANDS, POLICY, STOP_MM, SLOW_MM, distance_scale
 from bisect import bisect_left, bisect_right
 from math import ceil
 from statistics import median
@@ -27,7 +27,7 @@ def zone(frame, graded=False):
     if frame["kind"] != "hand" or frame["d"] is None:
         return "unknown"
     if graded:
-        scale = distance_scale(frame["d"])
+        scale = distance_scale(frame["d"], getattr(graded, "bands", BANDS))
         if scale in (0., 1.):
             return "near" if scale == 0 else "far"
         return f"slow{round(scale*100)}"
@@ -91,10 +91,10 @@ def annotate(frames, labels):
                 recognition_onset_ms_median=median(onsets) if onsets else None), runs
 
 
-def release_type(v):
+def release_type(v, graded=False):
     if v["kind"]=="clear":
         return "clear_resume"
-    if v["kind"] in ("hand","hand_bound") and v["d"] is not None and v["d"]>=1000*STOP_EXIT_M:
+    if v["kind"] in ("hand","hand_bound") and v["d"] is not None and v["d"]>=getattr(graded, "release_mm", 1000*STOP_EXIT_M):
         return "retreat_resume"
     return None
 
@@ -115,19 +115,19 @@ def opportunities(frames, end, graded=False):
             armed=False
         if current=="near":
             armed=True
-        releasable = release_type(frame) if armed else None
+        releasable = release_type(frame, graded) if armed else None
         prior = zone(previous, graded) if continuous else "unknown"
         prior_scale = 1. if prior == "far" else SLOW_TARGETS.get(prior, 0.)
         if graded and current in SLOW_TARGETS and prior_scale > SLOW_TARGETS[current] and not armed:
             event, dwell = current, 0.
-            matches = lambda f: zone(f, True) == current
+            matches = lambda f: zone(f, graded) == current
         elif current=="slow" and continuous and prior=="far" and not armed:
             event, dwell = "slowdown",0.
             matches = lambda f: zone(f)=="slow"
         elif releasable:
             event = releasable
-            dwell = CLEAR_SECONDS if event=="clear_resume" else RELEASE_SECONDS
-            matches = lambda f: release_type(f)==event
+            dwell = getattr(graded, "clear_seconds", CLEAR_SECONDS) if event=="clear_resume" else RELEASE_SECONDS
+            matches = lambda f: release_type(f, graded)==event
         else:
             index+=1
             continue
@@ -231,6 +231,7 @@ def evaluate(frames, robot, labels, start, end, graded=False):
 
 
 def report_rows(s):
+    stop_label = f"{DistancePolicy.from_run(s).stop_mm/10:g}cm 정지"
     def metric(group, name, value, unit, denominator=None):
         if isinstance(value,float):
             value=round(value,4)
@@ -259,9 +260,9 @@ def report_rows(s):
         if key.endswith("_resume"):
             yield metric(name,"재개 조건 충족 전 속도 상승 관측",s[key+"_early"],"회",s[key+"_opportunities"])
             yield metric(name,"재개 조건 충족 → 엔코더 움직임 P95",s[key+"_eligible_to_motion_ms_p95"],"ms",s[key+"_movement_confirmed"])
-    yield metric("1cm 정지","진입 관측 → 0% 명령 중앙값",s["to_command_ms_median"],"ms",s["to_command_ms_n"])
-    yield metric("1cm 정지","진입 관측 → 엔코더 정지 중앙값",s["to_still_ms_median"],"ms",s["to_still_ms_n"])
-    yield metric("1cm 정지","독립 라벨 기준 정지 요청 누락률",pct(s["stop_request_miss_rate"]),"%",s["labeled_stop_trials"])
+    yield metric(stop_label,"진입 관측 → 0% 명령 중앙값",s["to_command_ms_median"],"ms",s["to_command_ms_n"])
+    yield metric(stop_label,"진입 관측 → 엔코더 정지 중앙값",s["to_still_ms_median"],"ms",s["to_still_ms_n"])
+    yield metric(stop_label,"독립 라벨 기준 정지 요청 누락률",pct(s["stop_request_miss_rate"]),"%",s["labeled_stop_trials"])
     yield metric("반복 작업","O 배치·복귀 성공",int(s["success"]) if s["act_started"] else None,"0/1")
     yield metric("반복 작업","ACT 수행 시간",s["act_duration_s"],"초")
 

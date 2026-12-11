@@ -1,12 +1,12 @@
 """Summarize only measured intervals; retain reasons when a latency has no sample."""
-from proximity import stop_distance, POLICY
+from proximity import DistancePolicy, stop_distance, POLICY
 from collections import Counter
 from statistics import median
 
 
 def summarize_time(result, vision, motion, labels, stops, transitions, start, end, gap):
     total = None if start is None else end-start
-    graded = result.get("policy") == POLICY
+    graded = DistancePolicy.from_run(result) if result.get("policy") == POLICY else False
     stop_seconds = 0.
     stop_intervals = 0
     for a,b in zip(motion, motion[1:]):
@@ -38,7 +38,7 @@ def summarize_time(result, vision, motion, labels, stops, transitions, start, en
     if not stop_counts:
         near_count = sum(f["kind"]=="hand" and f["d"] is not None and stop_distance(f["d"], graded) for f in vision)
         stop_counts[f"정지 구간 완전 관측 {near_count}프레임, 바깥에서 안쪽으로 진입한 시점 미확인"]=0
-    add("1 cm 진입 → 엔코더 정지",stop_counts)
+    add(f"{getattr(graded, 'stop_mm', 10)/10:g} cm 진입 → 엔코더 정지",stop_counts)
     names={"different_resume_reason":"양의 속도 피드백에서 손 미검출 재개 사유 미확인","no_baseline":"손 이탈 직전 피드백 없음","no_act_feedback":"ACT 피드백 없음",
            "already_changed_or_not_held":"이탈 시점에 제어기 0% 미확인","censored":"관찰 구간이 응답 확인 전에 끝남",
            "feedback_gap":"피드백 공백","applied_motion_unconfirmed":"속도 반영 확인, 엔코더 움직임 미확인",

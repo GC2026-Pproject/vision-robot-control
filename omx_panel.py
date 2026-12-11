@@ -282,7 +282,8 @@ def make_server(operator, port):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ui-port", default=8765, type=int)
-    for flag in ("camera", "port", "server", "remote-model", "calibration", "base-transform"):
+    for flag in ("camera", "port", "server", "remote-model", "calibration", "base-transform",
+                 "num-hands", "hand-points", "link-scope", "distance-preset", "clear-seconds"):
         parser.add_argument("--" + flag)
     options = vars(parser.parse_args())
     port = options.pop("ui_port")

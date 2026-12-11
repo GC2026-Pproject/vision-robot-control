@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
-from proximity import BANDS, POLICY
+from proximity import DistancePolicy, POLICY
 import queue
 import sys
 import threading
@@ -31,7 +31,7 @@ def save_json(path, data):
 
 
 class ActRun:
-    def __init__(self, root=None):
+    def __init__(self, root=None, *, settings=None):
         self.origin = time.monotonic()
         self.started = datetime.now(timezone.utc)
         root = Path(root) if root is not None else Path(os.environ.get("OMX_V2_METRICS_DIR", ROOT/"metrics"))
@@ -43,7 +43,9 @@ class ActRun:
         self.closed = False
         self.lock = threading.Lock()
         self.error = None
-        self.run_data = dict(version="2차 개선", policy=POLICY, speed_bands=[dict(max_mm=mm, scale=scale) for mm, scale, _ in BANDS], stop_mm=10, distance_margin_mm=16, run_name=label.title, run_number=label.number, started_kst=label.started.isoformat(), started_utc=self.started.isoformat(), status="recording",
+        settings = settings or {}
+        policy = DistancePolicy.from_run(settings)
+        self.run_data = dict(**settings, version="2차 개선", policy=POLICY, speed_bands=[dict(max_mm=mm, scale=scale) for mm, scale, _ in policy.bands], stop_mm=policy.stop_mm, distance_margin_mm=16, run_name=label.title, run_number=label.number, started_kst=label.started.isoformat(), started_utc=self.started.isoformat(), status="recording",
                              monotonic_origin_s=self.origin, pid=os.getpid())
         save_json(self.folder/"run.json", self.run_data)
         (self.folder/"reference.csv").write_text("label,start_s,end_s,distance_mm\n",encoding="utf-8")
@@ -63,7 +65,7 @@ class ActRun:
         self.add("events", time.monotonic()-self.origin, name)
 
     def vision(self, capture, decision, kind, distance, link, tips, rgb_hands=None):
-        # Store the exact gripper values consumed by the live gate, in millimetres.
+        # Store the exact selected-link clearances consumed by the live gate, in millimetres.
         raw = distance.get("measured") if isinstance(distance,dict) else None
         distance = distance.get("gripper") if isinstance(distance,dict) else None
         self.add("vision", capture-self.origin, decision-self.origin, kind,

@@ -59,10 +59,66 @@ class RGBDAlignment:
         rotated_rays = (pixels @ self.depth_rays.T) @ rotation.T
         # A calibrated RGB camera's last intrinsic row is [0, 0, 1].
         # Cache the two image numerators and camera Z direction for each depth pixel.
-        self.u_ray, self.v_ray, self.z_ray = np.ascontiguousarray(
-            (rotated_rays @ self.intrinsics.T).T
-        )
+        self.rays = np.ascontiguousarray((rotated_rays @ self.intrinsics.T).T)
+        self.u_ray, self.v_ray, self.z_ray = self.rays
         self.u_shift, self.v_shift, self.z_shift = self.intrinsics @ self.color_from_depth[:3, 3]
+
+        self.roi_rays = self.rays.reshape(3, self.size[1], self.size[0]).astype(np.float32)
+        self.depth_to_image = self.intrinsics @ rotation @ self.depth_rays
+        self.pixel_shift = np.array([self.u_shift, self.v_shift, self.z_shift])
+
+    def align_hands(self, depth, detections):
+        """Inverse-project each padded RGB box at the near/far depth planes, then z-buffer only that crop."""
+        width, height = self.size
+        output = np.zeros((height, width), np.uint16)
+        near = np.min(depth, where=depth > 0, initial=65535)
+        far = depth.max()
+        if far == 0:
+            return output
+        inverse = []
+        for mm in (near, far):
+            h = self.depth_to_image.copy()
+            h[:, 2] += self.pixel_shift * (1000. / float(mm))
+            inverse.append(np.linalg.inv(h))
+        for pixels in detections:
+            if not np.isfinite(pixels).all():
+                continue
+            x0, y0 = np.maximum(np.floor(pixels.min(axis=0)).astype(int) - 24, 0)
+            x1, y1 = np.minimum(np.ceil(pixels.max(axis=0)).astype(int) + 25, self.size)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            corners = np.array([[x,y,1.] for x in (x0-1,x1) for y in (y0-1,y1)])
+            projected = np.concatenate([corners @ matrix.T for matrix in inverse])
+            if np.all(projected[:, 2] > 0):
+                uv = projected[:, :2] / projected[:, 2:]
+                lo = np.maximum(np.floor(uv.min(axis=0)).astype(int) - 1, 0)
+                hi = np.minimum(np.ceil(uv.max(axis=0)).astype(int) + 2, self.size)
+                if np.any(lo >= hi):
+                    continue
+                crop = np.s_[lo[1]:hi[1], lo[0]:hi[0]]
+            else:
+                crop = np.s_[:,:]
+            metres = depth[crop].astype(np.float32) * np.float32(.001)
+            u, v, z = self.roi_rays[:, crop[0], crop[1]] * metres + self.pixel_shift.astype(np.float32)[:,None,None]
+            valid = (metres > 0) & (z > .001)
+            denominator = np.where(valid, z, np.float32(1))
+            uvz = np.stack((u / denominator, v / denominator, 1000*z))
+            rounded = np.rint(uvz)
+            # At a half-pixel or half-mm tie, float32 rounding can move a foreground
+            # pixel into a hole. Resolve just those samples against the calibration precision.
+            ties = valid & (np.abs(np.abs(uvz - rounded) - .5) < .001).any(axis=0)
+            if ties.any():
+                rays = self.rays.reshape(3, height, width)[:, crop[0], crop[1]][:, ties]
+                exact = rays * (depth[crop][ties] * .001) + self.pixel_shift[:, None]
+                rounded[:, ties] = np.rint([exact[0]/exact[2], exact[1]/exact[2], 1000*exact[2]])
+            u, v, z_mm = rounded
+            valid &= (u >= x0) & (u < x1) & (v >= y0) & (v < y1)
+            patch = np.full((y1-y0, x1-x0), 65536, np.int32)
+            np.minimum.at(patch, (v[valid].astype(int)-y0, u[valid].astype(int)-x0),
+                          np.clip(z_mm[valid], 1, 65535).astype(np.int32))
+            patch[patch == 65536] = 0
+            output[y0:y1, x0:x1] = patch
+        return output
 
     def apply(self, color, depth_mm):
         return self.rectify_color(color), self.align_depth(depth_mm)

@@ -31,6 +31,7 @@ class ArmEnvelope:
             self.boxes.append((body, g, lo, hi, corners))
         if {b[0] for b in self.boxes} != LABELS.keys():
             raise ValueError("Incomplete OMX-F collision geometry")
+        self.arm_boxes = [box for box in self.boxes if box[0] != "link0"]
         self.gripper_boxes = [box for box in self.boxes if box[0] in GRIPPER_LINKS]
 
     def update(self, ticks):
@@ -39,10 +40,10 @@ class ArmEnvelope:
             self.data.joint(name).qpos[0] = q
         mj.mj_forward(self.model, self.data)
 
-    def project(self, base_from_cam, k):
+    def project(self, base_from_cam, k, *, boxes=None):
         outlines = {}
         in_view = True
-        for body, g, _, _, corners in self.boxes:
+        for body, g, _, _, corners in (self.boxes if boxes is None else boxes):
             world = corners @ self.data.geom_xmat[g].reshape(3, 3).T + self.data.geom_xpos[g]
             camera = (world - base_from_cam[:3, 3]) @ base_from_cam[:3, :3]
             if (camera[:, 2] <= 0).any():
@@ -77,12 +78,12 @@ class ArmEnvelope:
         for hand in hands:
             pixels = np.asarray(hand.landmarks_px)
             valid = np.asarray(hand.valid_indices)
-            if (pixels.shape != (5, 2) or not np.isfinite(pixels).all()
+            if (pixels.shape not in ((5, 2), (10, 2)) or not np.isfinite(pixels).all()
                     or (pixels < 0).any() or (pixels >= [640, 480]).any()
                     or not len(valid) or not np.isfinite(hand.points_base_m).all()):
                 raise ValueError("손끝 위치 또는 깊이 확인 대기")
             nearest = min(nearest, self.nearest(hand.points_base_m, boxes=boxes, margin_m=margin_m))
-            missing.extend(pixels[np.setdiff1d(range(5), valid)])
+            missing.extend(pixels[np.setdiff1d(range(len(pixels)), valid)])
         if missing:
             # One cone per missing endpoint, independent of all other fingers' depths.
             inverse_k = np.linalg.inv(intrinsics)
@@ -103,9 +104,9 @@ class ArmEnvelope:
             raise ValueError("손끝 위치 확인 대기")
         return (*nearest, bool(missing))
 
-    def gripper_distance(self, hands, base_from_camera, intrinsics):
+    def gripper_distance(self, hands, base_from_camera, intrinsics, *, boxes=None):
         gripper, jaw, partial = self.hand_distance(hands, base_from_camera, intrinsics,
-                                                  boxes=self.gripper_boxes, margin_m=0.)
+                                                  boxes=self.gripper_boxes if boxes is None else boxes, margin_m=0.)
         return dict(gripper=max(0., gripper - TIP_MARGIN_M), gripper_link=jaw,
                     measured=None if partial else gripper), partial
 

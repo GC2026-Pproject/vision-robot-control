@@ -24,12 +24,12 @@
   <span id="observer-error" role="alert"></span>
 </section>
 <div class="layout"><section class="panel camera"><div class="bar"><b>Astra · 작업 영역</b><span><span id="visionFps"></span><span id="vision">대기</span></span></div><div class="stage"><span id="placeholder" class="placeholder">카메라 영상 대기 중</span><img id="camera" hidden alt="Astra 카메라와 검출된 손"><canvas id="diagram" hidden width="640" height="480" aria-label="모의 손끝과 그리퍼 거리"></canvas></div></section>
-<div class="side"><section class="panel status"><div id="status" aria-live="polite">연결 대기</div><div id="reason" class="muted"></div><div class="pair"><span>그리퍼 판정 거리</span><span id="dist" class="digits">—</span></div><div class="pair"><span>손끝–그리퍼 측정 거리</span><b id="gripperMeasured">—</b></div><div class="pair"><span>가장 가까운 그리퍼 부위</span><b id="link">—</b></div><div class="pair"><span>허용 속도</span><b id="speed">0%</b></div><div class="pair"><span>재개까지</span><b id="count">—</b></div><div class="pair" id="resetRow" hidden><span>최근 타이머 초기화 원인</span><b id="resetCause"></b></div><small>그리퍼 판정 거리 = 손끝과 그리퍼 모델 간격에서 1.6 cm 차감 (최소 0)<br>판정 거리별 허용 속도 · 1 cm 이하 0% · 5 cm 이하 25% · 10 cm 이하 50% · 20 cm 이하 75% · 초과 100%<br>정지 후 손 미검출 3초 또는 판정 거리 1.5 cm 이상 0.25초로 재개합니다.</small></section>
+<div class="side"><section class="panel status"><div id="status" aria-live="polite">연결 대기</div><div id="reason" class="muted"></div><div class="pair"><span id="scopeTitle">판정 거리</span><span id="dist" class="digits">—</span></div><div class="pair"><span>손–로봇 측정 거리</span><b id="gripperMeasured">—</b></div><div class="pair"><span>가장 가까운 부위</span><b id="link">—</b></div><div class="pair"><span>허용 속도</span><b id="speed">0%</b></div><div class="pair"><span>재개까지</span><b id="count">—</b></div><div class="pair" id="resetRow" hidden><span>최근 타이머 초기화 원인</span><b id="resetCause"></b></div><small>판정 거리 = 측정점과 링크 모델 간격에서 1.6 cm 차감 (최소 0)<br><span id="bands"></span><br><span id="release"></span></small></section>
 <section class="panel" id="teamPanel" hidden>
 <h2>팀 비전 측정값</h2>
 <div class="pair"><span>측정 상태</span><b id="teamStatus">대기</b></div>
-<div class="pair"><span>손별 유효 손끝</span><b id="teamCounts">—</b></div>
-<div class="pair"><span>측정된 손끝과 그리퍼 모델 간 최소 거리</span><b class="digits" id="teamDistance">—</b></div>
+<div class="pair"><span>손별 유효 측정점</span><b id="teamCounts">—</b></div>
+<div class="pair"><span>손 측정점과 선택한 링크 간 최소 거리</span><b class="digits" id="teamDistance">—</b></div>
 <small>깊이가 측정된 점만 비교해요. 누락된 손끝은 더 가까울 수 있어요.</small>
 </section>
 <section class="panel"><h2>ACT 실행</h2>
@@ -84,6 +84,11 @@ const modes={REACQUIRE:['영상 복구 확인','#226386'],SYNC_WAIT:['영상 동
 function demo(s){let c=id('diagram').getContext('2d');c.fillStyle='#16271f';c.fillRect(0,0,640,480);c.strokeStyle='#30473d';c.lineWidth=1;for(let x=0;x<640;x+=32){c.beginPath();c.moveTo(x,0);c.lineTo(x,480);c.stroke()}for(let y=0;y<480;y+=32){c.beginPath();c.moveTo(0,y);c.lineTo(640,y);c.stroke()}
 let t=(s.cursor||0)/100;let p=[[140,360],[145,240],[250+30*t,165],[340+20*t,240]];c.lineCap='round';c.lineWidth=23;c.strokeStyle='#8faaa0';c.beginPath();p.forEach(([x,y],i)=>i?c.lineTo(x,y):c.moveTo(x,y));c.stroke();for(const [x,y] of p){c.beginPath();c.arc(x,y,10,0,Math.PI*2);c.fillStyle='#d5e6dc';c.fill()}if(s.distance!=null){let x=p[3][0]+30+s.distance*500,y=p[3][1];c.fillStyle='#df9c78';c.beginPath();c.arc(x,y,14,0,7);c.fill();c.setLineDash([5,5]);c.lineWidth=2;c.strokeStyle='#f9d6ad';c.beginPath();c.moveTo(p[3][0]+14,y);c.lineTo(x-13,y);c.stroke();c.setLineDash([])}}
 let lastFrame=0,loading=false;async function draw(){try{let r=await fetch('/state',{cache:'no-store',signal:AbortSignal.timeout(1400)});if(!r.ok)throw Error();let s=await r.json(),m=modes[s.mode]||modes.UNKNOWN;document.documentElement.style.setProperty('--accent',m[1]);set('status',s.active&&s.speed===0&&s.mode!=='SYNC_WAIT'?'정지 요청':s.mode==='SLOW'?'감속 '+Math.round(s.speed*4):m[0]);set('reason',s.reason);showObservation(s.observer);set('source',s.source);set('vision',s.vision);set('visionFps',Number.isFinite(s.vision_fps)?s.vision_fps.toFixed(1)+' FPS · ':'');set('dist',s.distance==null?'—':(s.distance*100).toFixed(1)+' cm');set('link',s.link||'—');set('speed',Math.round(s.speed*100)+'%');set('count',s.remaining==null?'—':s.remaining.toFixed(1)+'초');set('gpu',s.gpu);set('phase',s.phase+(s.active&&s.speed===0&&s.mode!=='SYNC_WAIT'?' · 정지 확인 중':''));set('sample',s.sample||'—');set('steps',s.total?s.cursor+' / '+s.total:'—');id('progress').style.width=(s.total?100*s.cursor/s.total:0)+'%';set('error',s.error||'');
+if (s.band_cm) {
+    set('scopeTitle', s.distance_scope + ' 판정 거리');
+    set('bands', s.band_cm.map((cm,i) => cm + ' cm 이하 ' + (25*i) + '%').join(' · ') + ' · 초과 100%');
+    set('release', '정지 후 손 미검출 ' + s.clear_seconds + '초 또는 판정 거리 ' + s.release_cm.toFixed(1) + ' cm 이상 0.25초 유지 후 재개');
+}
 set('gripperMeasured',s.gripper_measured==null?'—':(s.gripper_measured*100).toFixed(1)+' cm');
 set('pathNote', s.path_note || ''); id('pathNote').hidden = !s.path_note;
 if (s.distance_bound && s.distance != null) set('dist', '≥ ' + (Math.floor(s.distance * 1000) / 10).toFixed(1) + ' cm');
@@ -102,7 +107,7 @@ const team = s.team_measurement;
 id('teamPanel').hidden = !team;
 if (team) {
     set('teamStatus', team.status);
-    set('teamCounts', team.counts.map(n => n + '/5').join(' · ') || '—');
+    set('teamCounts', team.counts.map(n => n + '/' + (team.point_count || 5)).join(' · ') || '—');
     set('teamDistance', team.distance == null ? '—' : (team.distance * 100).toFixed(1) + ' cm · ' + team.link);
 }
 id('events').replaceChildren(...s.events.map(([t,k,v])=>{let li=document.createElement('li'),tm=document.createElement('time');tm.textContent=t;li.append(tm,(modes[k]||modes.UNKNOWN)[0]+' · '+v);return li}));let sim=s.source.includes('데모');id('diagram').hidden=!sim;if(sim)demo(s);id('placeholder').hidden=sim||s.has_image;if(!sim&&s.has_image&&!loading&&Date.now()-lastFrame>90){loading=true;let im=new Image();im.onload=()=>{id('camera').src=im.src;id('camera').hidden=false;loading=false};im.onerror=()=>{loading=false};im.src='/camera.jpg?t='+Date.now();lastFrame=Date.now()}

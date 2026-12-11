@@ -19,18 +19,38 @@ BAND_LABEL = {scale: name for _, scale, name in BANDS}
 BAND_LABEL[1.] = "정상"
 
 
-def distance_scale(mm):
-    return next((scale for limit, scale, _ in BANDS if mm <= limit), 1.)
+class DistancePolicy:
+    def __init__(self, preset="standard", clear_seconds=CLEAR_SECONDS, scope="gripper"):
+        if preset not in ("standard", "wide") or scope not in ("arm", "gripper"):
+            raise ValueError("Unknown proximity configuration")
+        if not math.isfinite(clear_seconds) or clear_seconds <= 0:
+            raise ValueError("clear_seconds must be finite and positive")
+        limits = tuple(band[0] for band in BANDS) if preset == "standard" else (50, 100, 180, 250)
+        self.bands = tuple((mm, scale, name) for mm, (_, scale, name) in zip(limits, BANDS))
+        self.clear_seconds = clear_seconds
+        self.stop_mm = limits[0]
+        self.release_mm = self.stop_mm + 5
+        self.label = "로봇팔" if scope == "arm" else "그리퍼"
+
+    @classmethod
+    def from_run(cls, run):
+        return cls(run.get("distance_preset", "standard"), run.get("clear_seconds", CLEAR_SECONDS),
+                   run.get("link_scope", "gripper"))
+
+
+def distance_scale(mm, bands=BANDS):
+    return next((scale for limit, scale, _ in bands if mm <= limit), 1.)
 
 
 def stop_distance(mm, graded):
-    return mm <= STOP_MM if graded else mm < STOP_MM
+    return mm <= getattr(graded, "stop_mm", STOP_MM) if graded else mm < STOP_MM
 
 
 class Gate:
     """Enter a closer zone immediately and require sustained clearance to increase speed."""
     def __init__(self, zones=GRIPPER_ZONES):
         self.stop_m, self.slow_m, self.stop_exit_m, self.slow_exit_m = zones
+        self.clear_seconds = CLEAR_SECONDS
         self.last = None
         self.last_input = None
         self.clear_frame = False
@@ -105,7 +125,7 @@ class Gate:
                     if not self.hand_hold:
                         self.mode, self.reason = "REACQUIRE", "손 미검출 1/2 · 다음 정상 영상 확인 중"
                         return
-                if self.hand_hold and round(stamp * 1e9) - round(self.absent_since * 1e9) < int(CLEAR_SECONDS * 1e9):
+                if self.hand_hold and round(stamp * 1e9) - round(self.absent_since * 1e9) < int(self.clear_seconds * 1e9):
                     if self.mode == "STOP" and stamp - self.absent_since < RELEASE_SECONDS:
                         self.reason = "손 미검출 확인 중 · 정지 유지"
                     else:
@@ -160,7 +180,7 @@ class Gate:
             self.distance, self.link = None, ""
         remaining = None
         if self.absent_since is not None and self.hand_hold:
-            remaining = max(0.0, CLEAR_SECONDS - (self.last - self.absent_since))
+            remaining = max(0.0, self.clear_seconds - (self.last - self.absent_since))
         return dict(mode=self.mode, speed={"RUN": 1.0, "SLOW": self.slow_speed}.get(self.mode, 0.0),
                     remaining=remaining, distance=self.distance, distance_bound=self.distance_bound,
                     link=self.link, reason=self.reason,
@@ -168,26 +188,29 @@ class Gate:
 
 
 class WorkspaceGate(Gate):
-    """Use the moving gripper as the reference for fingertip proximity."""
-    def __init__(self):
+    """Apply the configured workspace thresholds to the camera clearance."""
+    def __init__(self, policy=None):
         super().__init__()
+        self.policy = policy or DistancePolicy()
+        self.clear_seconds = self.policy.clear_seconds
+        self.stop_exit_m = self.policy.release_mm / 1000
         self.measured = None
 
     def _hand_zone(self, stamp, distance):
-        requested = distance_scale(distance * 1000)
+        requested = distance_scale(distance * 1000, self.policy.bands)
         if self.distance_bound:
             requested = min(requested, .5)
         current = {"RUN": 1., "STOP": 0., "SLOW": self.slow_speed}[self.zone]
         if requested == 0:
             self.zone = "STOP"
-            reason = "손끝 깊이 일부 누락 · 1 cm 간격 확인 대기" if self.distance_bound else "손끝 거리 1 cm 이하"
+            reason = ("깊이 일부 누락 · " if self.distance_bound else "") + f"거리 {self.policy.stop_mm/10:g} cm 이하"
             self._stop("STOP", reason)
             self.hand_hold = True
             return
         if requested > current:
             if current == 0 and distance < self.stop_exit_m:
                 self.release = None
-                self.mode, self.reason = "STOP", "손끝 거리 1.5 cm 이상 유지 확인 중"
+                self.mode, self.reason = "STOP", f"거리 {self.policy.release_mm/10:g} cm 이상 유지 확인 중"
                 return
             if not self._confirmed(stamp, ("increase", requested)):
                 self.mode = self.zone
@@ -198,7 +221,7 @@ class WorkspaceGate(Gate):
             self.slow_speed = requested
         self.zone = self.mode = "RUN" if requested == 1 else "SLOW"
         self.hand_hold = False
-        self.reason = BAND_LABEL[requested] + (" · 일부 손끝 깊이 누락, 거리 하한 적용" if self.distance_bound else " · 손끝 거리")
+        self.reason = BAND_LABEL[requested] + (" · 일부 손끝 깊이 누락, 거리 하한 적용" if self.distance_bound else " · 손 측정점 거리")
 
     def observation(self, stamp, kind, distances, reason, now):
         data = distances if isinstance(distances, dict) else {}
@@ -206,7 +229,7 @@ class WorkspaceGate(Gate):
         self.measured = None
         if kind in ("hand", "hand_bound"):
             if type(distance) not in (int, float) or not math.isfinite(distance) or distance < 0:
-                kind, reason, distance = "unmeasured_hand", "그리퍼 거리 측정 대기", None
+                kind, reason, distance = "unmeasured_hand", self.policy.label + " 거리 측정 대기", None
             else:
                 reason = data.get("gripper_link", reason)
                 measured = data.get("measured")
@@ -217,6 +240,8 @@ class WorkspaceGate(Gate):
     def view(self, now):
         state = super().view(now)
         if state["distance"] is not None:
-            state["reason"] = "그리퍼 · " + state["reason"]
+            state["reason"] = self.policy.label + " · " + state["reason"]
+        state.update(distance_scope=self.policy.label, band_cm=[b[0]/10 for b in self.policy.bands],
+                     clear_seconds=self.clear_seconds, release_cm=self.stop_exit_m*100)
         state["gripper_measured"] = self.measured if state["distance"] is not None else None
         return state

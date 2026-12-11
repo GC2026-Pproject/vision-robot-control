@@ -90,7 +90,7 @@ class TransferTests(unittest.TestCase):
         node.scale_ready = True
         node.wait = lambda future, timeout: future
         node.action = Mock()
-        node.action.send_goal_async.return_value.accepted = True
+        node.action.send_goal_async.return_value.result.return_value.accepted = True
         node.confirm_waypoint = Mock()
         self.bridge.send.side_effect = node.play
         self.path[85][1] = -1.8788584470748901
